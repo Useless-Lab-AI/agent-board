@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('agentBoardDesktop', {
   checkForUpdates: (manual = false) => ipcRenderer.invoke('desktop:check-updates', !!manual),
   startUpdate: () => ipcRenderer.invoke('desktop:start-update'),
   installUpdate: () => ipcRenderer.invoke('desktop:install-update'),
+  ensureServer: () => ipcRenderer.invoke('desktop:ensure-server'),
   onUpdateState: (callback) => {
     const handler = (_e, state) => callback(state);
     ipcRenderer.on('desktop:update-state', handler);

@@ -2,11 +2,12 @@ import { open } from 'node:fs/promises';
 import type { DisplayEvent, EventPage, Execution, Vector } from '../shared/types.js';
 import type { NativeSession, SourceFile } from './discovery.js';
 import { codexRecord, type ParsedRecord } from './codex-reader.js';
-import { claudeRecord } from './claude-reader.js';
+import { claudeRecord, getClaudeSubagentFiles } from './claude-reader.js';
 import { antigravityRecord } from './antigravity-reader.js';
 import { contained, cursors, hash, HttpError } from './security.js';
 const BATCH = 2 * 1024 * 1024;
 const RECORD = 256 * 1024;
+const MAX_ITEM_TEXT = 2 * 1024 * 1024;
 interface Row {
   start: number;
   end: number;
@@ -53,20 +54,21 @@ export class EventReader {
     start: number,
     end: number,
   ): Row {
+    const oversizeNotice = (): ParsedRecord => ({
+      items: [
+        {
+          role: 'notice',
+          text: 'content truncated: size limit exceeded（原生记录超过 256 KiB）',
+        },
+      ],
+      output: true,
+      state: 'UNKNOWN',
+      reason: '记录超限，状态无法确认',
+    });
     let parsed: ParsedRecord;
-    if (line.length > RECORD)
-      parsed = {
-        items: [
-          {
-            role: 'notice',
-            text: 'content truncated: size limit exceeded（原生记录超过 256 KiB）',
-          },
-        ],
-        output: true,
-        state: 'UNKNOWN',
-        reason: '记录超限，状态无法确认',
-      };
-    else
+    if (line.length > BATCH) {
+      parsed = oversizeNotice();
+    } else {
       try {
         const record = JSON.parse(line.toString('utf8'));
         parsed =
@@ -75,14 +77,27 @@ export class EventReader {
             : session.provider === 'antigravity'
               ? antigravityRecord(record)
               : claudeRecord(record);
+        if (line.length > RECORD) {
+          const nonImageTooLarge = parsed.items.some((item) => {
+            const withoutBase64 = item.text.replace(/\[图片:\s*data:image\/[^\]]+\]/g, '');
+            return Buffer.byteLength(withoutBase64, 'utf8') > RECORD;
+          });
+          if (nonImageTooLarge) {
+            parsed = oversizeNotice();
+          }
+        }
       } catch {
-        parsed = {
-          items: [{ role: 'notice', text: '原生记录无法解析；此行未作为有效内容处理' }],
-          output: false,
-          state: 'UNKNOWN',
-          reason: '原生记录解析失败',
-        };
+        parsed =
+          line.length > RECORD
+            ? oversizeNotice()
+            : {
+                items: [{ role: 'notice', text: '原生记录无法解析；此行未作为有效内容处理' }],
+                output: false,
+                state: 'UNKNOWN',
+                reason: '原生记录解析失败',
+              };
       }
+    }
     const key = parsed.nativeId
       ? `native:${parsed.nativeId}`
       : `${file.key}:${file.generation}:${start}:${hash(line)}`;
@@ -92,7 +107,7 @@ export class EventReader {
       parsed,
       items: parsed.items.map((item, i) => ({
         ...item,
-        text: item.text.slice(0, RECORD),
+        text: item.text.slice(0, MAX_ITEM_TEXT),
         id: key + ':' + i,
         segment: file.key.slice(0, 6),
       })),
@@ -143,9 +158,11 @@ export class EventReader {
   }
   async page(session: NativeSession, token?: string, limit = 100): Promise<EventPage> {
     if (!session.files.length) throw new HttpError(503, '原生来源不可用');
-    const signature = session.files
-      .map((f) => `${f.key}:${f.generation}:${f.size}:${f.mtime}`)
-      .join('|');
+    const subFiles = session.provider === 'claude' ? await getClaudeSubagentFiles(session) : [];
+    const signature = [
+      ...session.files.map((f) => `${f.key}:${f.generation}:${f.size}:${f.mtime}`),
+      ...subFiles.map((f) => `sub:${f.key}:${f.generation}:${f.size}:${f.mtime}`),
+    ].join('|');
     const cached = this.cache.get(session.id);
     if (!token && limit === 100 && cached?.signature === signature) {
       this.cache.delete(session.id);
@@ -238,6 +255,84 @@ export class EventReader {
         file: session.files[index].key,
         end,
       });
+
+    if (subFiles.length > 0) {
+      let minTs = Infinity;
+      let maxTs = -Infinity;
+      for (const item of items) {
+        if (item.timestamp) {
+          const t = Date.parse(item.timestamp);
+          if (!Number.isNaN(t)) {
+            if (t < minTs) minTs = t;
+            if (t > maxTs) maxTs = t;
+          }
+        }
+      }
+      if (!truncated && !nextCursor) minTs = 0;
+      if (!token) maxTs = Infinity;
+      const effectiveMinTs = minTs === Infinity ? 0 : minTs;
+
+      const subItems: DisplayEvent[] = [];
+      for (const sf of subFiles) {
+        if (sf.mtime < effectiveMinTs - 60_000) continue;
+        try {
+          const readSize = Math.min(sf.size, 512 * 1024);
+          const start = Math.max(0, sf.size - readSize);
+          const sfSource: SourceFile = {
+            path: sf.path,
+            root: sf.root,
+            key: sf.key,
+            generation: sf.generation,
+            size: sf.size,
+            mtime: sf.mtime,
+            anchor: '',
+            head: {},
+          };
+          const buffer = await this.bytes(sfSource, start, sf.size);
+          const subRows = this.rows(session, sfSource, buffer, start, start > 0);
+          for (const row of subRows) {
+            for (const item of row.items) {
+              if (seen.has(item.id)) continue;
+              const t = item.timestamp ? Date.parse(item.timestamp) : NaN;
+              if (!Number.isNaN(t)) {
+                if (t < effectiveMinTs || t > maxTs) continue;
+              } else if (token) {
+                continue;
+              }
+              seen.add(item.id);
+              subItems.push(item);
+            }
+          }
+        } catch {}
+      }
+
+      if (subItems.length > 0) {
+        subItems.sort((a, b) => {
+          const ta = a.timestamp ? Date.parse(a.timestamp) : 0;
+          const tb = b.timestamp ? Date.parse(b.timestamp) : 0;
+          return (Number.isNaN(ta) ? 0 : ta) - (Number.isNaN(tb) ? 0 : tb);
+        });
+        const maxSubItems = Math.min(limit, 60);
+        const recentSubItems =
+          subItems.length > maxSubItems ? subItems.slice(subItems.length - maxSubItems) : subItems;
+        const merged: DisplayEvent[] = [];
+        let i = 0;
+        let j = 0;
+        while (i < items.length && j < recentSubItems.length) {
+          const mainTs = items[i].timestamp ? Date.parse(items[i].timestamp!) : NaN;
+          const subTs = recentSubItems[j].timestamp ? Date.parse(recentSubItems[j].timestamp!) : NaN;
+          if (Number.isNaN(mainTs) || Number.isNaN(subTs) || mainTs <= subTs) {
+            merged.push(items[i++]);
+          } else {
+            merged.push(recentSubItems[j++]);
+          }
+        }
+        while (i < items.length) merged.push(items[i++]);
+        while (j < recentSubItems.length) merged.push(recentSubItems[j++]);
+        items.splice(0, items.length, ...merged);
+      }
+    }
+
     const page: EventPage = {
       items,
       nextCursor,

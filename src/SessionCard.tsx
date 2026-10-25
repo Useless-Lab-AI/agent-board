@@ -12,6 +12,16 @@ import { readPage, request } from './api.js';
 import { InteractionPanel } from './InteractionPanel.js';
 import { ToolEventView } from './ToolEventView.js';
 import { MarkdownCodeBlock } from './MarkdownCodeBlock.js';
+import {
+  MarkdownImageCard,
+  MarkdownImageChipLink,
+  MarkdownImageLightbox,
+  extractMarkdownImageSlides,
+  isMarkdownImageLink,
+  normalizeMarkdownImages,
+  resolveMarkdownImageUrl,
+  type LightboxSlideItem,
+} from './MarkdownImageCard.js';
 import { CopyButton } from './CopyButton.js';
 import { useI18n } from './i18n/index.js';
 import { playSound } from './sound.js';
@@ -59,6 +69,7 @@ function extractPreviewSnippet(
       let cleaned = ev.text
         .replace(/```[\s\S]*?```/g, ' [代码] ')
         .replace(/`([^`]+)`/g, '$1')
+        .replace(/\[(?:图片|Image):\s*[^\]]+\]/g, '[图片]')
         .replace(/!\[[^\]]*\]\([^)]*\)/g, '[图片]')
         .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
         .replace(/^[#>*\-\d.]+\s+/gm, '')
@@ -77,15 +88,23 @@ function extractPreviewSnippet(
 }
 
 function EventContent({
+  sessionId,
   event,
   defaultOpenTool = false,
   onQuickInteract,
 }: {
+  sessionId: string;
   event: DisplayEvent;
   defaultOpenTool?: boolean;
   onQuickInteract?: () => void;
 }) {
   const { t, tr, formatTime } = useI18n();
+  const [lightboxState, setLightboxState] = useState<{
+    open: boolean;
+    index: number;
+    slides: LightboxSlideItem[];
+    portalRoot: HTMLElement | null;
+  }>({ open: false, index: 0, slides: [], portalRoot: null });
 
   if (event.role === 'tool') {
     return (
@@ -98,6 +117,61 @@ function EventContent({
       </div>
     );
   }
+
+  if (event.role === 'notice') {
+    return (
+      <div className={styles.event} data-role={event.role} data-event-id={event.id}>
+        <p className={styles.recordNotice}>ℹ️ {tr(event.text)}</p>
+      </div>
+    );
+  }
+
+  const inlineDataImages: string[] = [];
+  const textWithoutDataImages = event.text
+    .replace(/\[(?:图片|Image):\s*(data:image\/[^\]]+)\]/gi, (_m, dataUri: string) => {
+      inlineDataImages.push(dataUri.trim());
+      return '';
+    })
+    .trim();
+
+  const normalizedText = normalizeMarkdownImages(textWithoutDataImages);
+  const mdSlides = extractMarkdownImageSlides(normalizedText, sessionId);
+  const dataSlides: LightboxSlideItem[] = inlineDataImages.map((src, idx) => {
+    const title = inlineDataImages.length > 1 ? `附加图片 #${idx + 1}` : '附加图片';
+    return {
+      src,
+      alt: title,
+      title,
+      download: { url: src, filename: `image-${idx + 1}.png` },
+    };
+  });
+  const slides = [...mdSlides, ...dataSlides];
+
+  const handleOpenPreview = (
+    src: string,
+    alt: string | undefined,
+    ev: React.MouseEvent<HTMLElement>,
+  ) => {
+    const parentDialog = ev.currentTarget.closest('dialog[open]') as HTMLElement | null;
+    const idx = slides.findIndex((s) => s.src === src);
+    if (idx >= 0) {
+      setLightboxState({
+        open: true,
+        index: idx,
+        slides,
+        portalRoot: parentDialog,
+      });
+    } else {
+      const title = alt?.trim() || '图片预览';
+      setLightboxState({
+        open: true,
+        index: 0,
+        slides: [{ src, alt: title, title, download: { url: src, filename: 'image.png' } }],
+        portalRoot: parentDialog,
+      });
+    }
+  };
+
   return (
     <div className={styles.event} data-role={event.role} data-event-id={event.id}>
       <div className={styles.eventLabel}>
@@ -110,9 +184,9 @@ function EventContent({
               {formatTime(event.timestamp)}
             </time>
           )}
-          {event.text && (
+          {textWithoutDataImages && (
             <CopyButton
-              text={event.text}
+              text={textWithoutDataImages}
               label={t.card.copyMessage}
               copiedLabel={t.common.copied}
               variant="message"
@@ -120,34 +194,76 @@ function EventContent({
           )}
         </div>
       </div>
-      {event.role === 'notice' ? (
-        <p className={styles.recordNotice}>{tr(event.text)}</p>
-      ) : (
-        <div className={styles.markdown}>
+      <div className={styles.markdown}>
+        {normalizedText && (
           <Markdown
             remarkPlugins={[remarkGfm]}
             skipHtml
+            urlTransform={(url) => (/^\s*(javascript|vbscript):/i.test(url) ? '' : url)}
             components={{
               pre: ({ children, ...props }) => (
                 <MarkdownCodeBlock {...props}>{children}</MarkdownCodeBlock>
               ),
-              img: ({ alt }) => (
-                <span className={styles.recordNotice}>{t.card.imageNotLoaded(alt)}</span>
-              ),
-              a: ({ href, children }) =>
-                /^https?:\/\//i.test(href ?? '') ? (
+              img: ({ src, alt }) => {
+                const resolved = resolveMarkdownImageUrl(src, sessionId);
+                return (
+                  <MarkdownImageCard
+                    src={resolved}
+                    alt={alt}
+                    fallbackText={t.card.imageNotLoaded(alt)}
+                    onPreview={handleOpenPreview}
+                  />
+                );
+              },
+              a: ({ href, children }) => {
+                if (isMarkdownImageLink(href)) {
+                  const resolved = resolveMarkdownImageUrl(href, sessionId);
+                  const labelText =
+                    typeof children === 'string'
+                      ? children
+                      : Array.isArray(children)
+                        ? children.map((c) => (typeof c === 'string' ? c : '')).join('')
+                        : '';
+                  return (
+                    <MarkdownImageChipLink
+                      src={resolved}
+                      label={labelText.trim() || '图片预览'}
+                      onPreview={handleOpenPreview}
+                    >
+                      {children}
+                    </MarkdownImageChipLink>
+                  );
+                }
+                return /^https?:\/\//i.test(href ?? '') ? (
                   <a href={href} target="_blank" rel="noopener noreferrer">
                     {children} ↗
                   </a>
                 ) : (
                   <span>{children}</span>
-                ),
+                );
+              },
             }}
           >
-            {event.text}
+            {normalizedText}
           </Markdown>
-        </div>
-      )}
+        )}
+        {dataSlides.map((slide, idx) => (
+          <MarkdownImageCard
+            key={idx}
+            src={slide.src}
+            alt={slide.alt}
+            fallbackText={t.card.imageNotLoaded(slide.alt)}
+            onPreview={handleOpenPreview}
+          />
+        ))}
+        <MarkdownImageLightbox
+          open={lightboxState.open}
+          index={lightboxState.index}
+          slides={lightboxState.slides}
+          portalRoot={lightboxState.portalRoot}
+          onClose={() => setLightboxState((prev) => ({ ...prev, open: false }))}
+        />
+      </div>
     </div>
   );
 }
@@ -192,6 +308,8 @@ export function SessionCard({
     Boolean((initialPrompt && initialPrompt.trim()) || session.execution === 'RUNNING'),
   );
   const [error, setError] = useState('');
+  const [reloading, setReloading] = useState(false);
+  const [errorPulse, setErrorPulse] = useState(0);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<EventPage>();
   const [expanded, setExpanded] = useState(() => Boolean(autoExpand));
@@ -213,6 +331,7 @@ export function SessionCard({
     if (!el || !expanded) return;
     if ('closedBy' in HTMLDialogElement.prototype) return;
     const handleBackdropClick = (event: MouseEvent) => {
+      if (document.querySelector('.yarl__root')) return;
       if (event.target !== el) return;
       const rect = el.getBoundingClientRect();
       if (
@@ -316,10 +435,18 @@ export function SessionCard({
     }
     inFlightReload.current = true;
     pendingReload.current = false;
+    const startedAt = Date.now();
+    if (force) setReloading(true);
     const version = ++requestVersion.current;
     try {
       const fetchFn = expanded || autoExpand || force ? request : readPage;
       const result = await fetchFn<EventPage>(endpoint);
+      if (force) {
+        const elapsed = Date.now() - startedAt;
+        if (elapsed < 240) {
+          await new Promise((r) => setTimeout(r, 240 - elapsed));
+        }
+      }
       if (version !== requestVersion.current) return;
       if (force || initial.current || follow.current) {
         follow.current = true;
@@ -333,8 +460,18 @@ export function SessionCard({
         );
       setError('');
     } catch (e) {
-      if (version === requestVersion.current) setError((e as Error).message);
+      if (force) {
+        const elapsed = Date.now() - startedAt;
+        if (elapsed < 240) {
+          await new Promise((r) => setTimeout(r, 240 - elapsed));
+        }
+      }
+      if (version === requestVersion.current) {
+        setError((e as Error).message);
+        if (force) setErrorPulse((p) => p + 1);
+      }
     } finally {
+      if (force) setReloading(false);
       if (version === requestVersion.current) {
         inFlightReload.current = false;
         if (pendingReload.current) {
@@ -720,6 +857,7 @@ export function SessionCard({
                     <p className={styles.segment}>{t.card.nativeSegment(event.segment)}</p>
                   )}
                 <EventContent
+                  sessionId={session.id}
                   event={event}
                   defaultOpenTool={isPendingQuestionOnCard}
                   onQuickInteract={
@@ -768,15 +906,44 @@ export function SessionCard({
       {(error || pending || (!isModal && isStaleWorker)) && (
         <div className={styles.inlineStatus}>
           {error ? (
-            <span role="alert">
-              {error} <button onClick={() => void reload(true)}>{t.common.reload}</button>
+            <span
+              key={errorPulse}
+              role="alert"
+              className={`${styles.inlineErrorRow} ${errorPulse > 0 ? styles.errorShake : ''}`}
+            >
+              <span className={styles.inlineErrorText}>{tr(error)}</span>
+              <button
+                type="button"
+                disabled={reloading}
+                onClick={() => {
+                  playSound('click');
+                  void reload(true);
+                }}
+              >
+                <span className={reloading ? styles.spinIcon : ''} aria-hidden="true">
+                  ↻
+                </span>
+                <span>{reloading ? t.common.reloading : t.common.reload}</span>
+              </button>
             </span>
           ) : pending ? (
             <button onClick={latest}>{t.card.viewLatestOutput}</button>
           ) : (
             <span role="status" className={styles.staleInlineStatus}>
               ⚠️ {t.card.staleNotice}{' '}
-              <button onClick={() => void reload(true)}>{t.common.reload}</button>
+              <button
+                type="button"
+                disabled={reloading}
+                onClick={() => {
+                  playSound('click');
+                  void reload(true);
+                }}
+              >
+                <span className={reloading ? styles.spinIcon : ''} aria-hidden="true">
+                  ↻
+                </span>
+                <span>{reloading ? t.common.reloading : t.common.reload}</span>
+              </button>
             </span>
           )}
         </div>
@@ -833,7 +1000,7 @@ export function SessionCard({
           if (typeof window === 'undefined') return;
           if (!window.matchMedia('(max-width: 768px)').matches) return;
           const target = e.target as HTMLElement | null;
-          if (target?.closest('button, a, input, select, textarea')) return;
+          if (target?.closest('button, a, input, select, textarea, [role="button"]')) return;
           playSound('click');
           toggleExpand(true);
         }}
@@ -889,7 +1056,13 @@ export function SessionCard({
         ref={dialog}
         closedby="any"
         className={styles.dialog}
-        onCancel={() => toggleExpand(false)}
+        onCancel={(e) => {
+          if (document.querySelector('.yarl__root')) {
+            e.preventDefault();
+            return;
+          }
+          toggleExpand(false);
+        }}
         onClose={() => toggleExpand(false)}
         aria-label={t.card.sessionDetails(sessionTitle)}
       >

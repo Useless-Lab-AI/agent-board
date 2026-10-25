@@ -22,6 +22,9 @@ export interface FileMetadata {
 }
 export class SessionStore {
   private db: DatabaseSync;
+  private metaCache = new Map<string, Metadata>();
+  private fileCache = new Map<string, FileMetadata>();
+  private maxOrdinal = -1;
   readonly secret: string;
   constructor(readonly directory: string) {
     mkdirSync(directory, { recursive: true });
@@ -44,6 +47,37 @@ export class SessionStore {
     this.secret = existing?.value ?? randomBytes(32).toString('hex');
     if (!existing)
       this.db.prepare('INSERT INTO settings VALUES (?,?)').run('cursor-secret', this.secret);
+
+    const metaRows = this.db.prepare('SELECT * FROM metadata').all() as Record<
+      string,
+      string | number | null
+    >[];
+    for (const row of metaRows) {
+      const id = String(row.id);
+      const ordinal = Number(row.ordinal);
+      if (ordinal > this.maxOrdinal) this.maxOrdinal = ordinal;
+      this.metaCache.set(id, {
+        id,
+        ordinal,
+        baseline: JSON.parse(String(row.baseline)),
+        read: row.read_cursor ? JSON.parse(String(row.read_cursor)) : null,
+        archived: row.archive_cursor ? JSON.parse(String(row.archive_cursor)) : null,
+        observed: JSON.parse(String(row.observed)),
+        progress: JSON.parse(String(row.progress)),
+        discovered: Number(row.discovered),
+      });
+    }
+
+    const fileRows = this.db.prepare('SELECT * FROM source_metadata').all() as unknown as FileMetadata[];
+    for (const row of fileRows) {
+      this.fileCache.set(row.key, {
+        key: String(row.key),
+        identity: String(row.identity),
+        generation: String(row.generation),
+        size: Number(row.size),
+        anchor: String(row.anchor),
+      });
+    }
   }
   getSetting(key: string): string | undefined {
     const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key) as
@@ -59,13 +93,17 @@ export class SessionStore {
       .run(key, value);
   }
   get(id: string): Metadata | undefined {
+    const cached = this.metaCache.get(id);
+    if (cached) return { ...cached };
     const row = this.db.prepare('SELECT * FROM metadata WHERE id=?').get(id) as
       | Record<string, string | number | null>
       | undefined;
     if (!row) return;
-    return {
+    const ordinal = Number(row.ordinal);
+    if (ordinal > this.maxOrdinal) this.maxOrdinal = ordinal;
+    const meta: Metadata = {
       id,
-      ordinal: Number(row.ordinal),
+      ordinal,
       baseline: JSON.parse(String(row.baseline)),
       read: row.read_cursor ? JSON.parse(String(row.read_cursor)) : null,
       archived: row.archive_cursor ? JSON.parse(String(row.archive_cursor)) : null,
@@ -73,21 +111,35 @@ export class SessionStore {
       progress: JSON.parse(String(row.progress)),
       discovered: Number(row.discovered),
     };
+    this.metaCache.set(id, meta);
+    return { ...meta };
   }
   ensure(id: string, baseline: Vector): Metadata {
     const found = this.get(id);
     if (found) return found;
-    const { n } = this.db
-      .prepare('SELECT COALESCE(MAX(ordinal),-1)+1 AS n FROM metadata')
-      .get() as { n: number };
+    const n = this.maxOrdinal + 1;
+    this.maxOrdinal = n;
+    const discovered = Date.now();
     this.db
       .prepare(
         'INSERT INTO metadata (id,ordinal,baseline,read_cursor,archive_cursor,observed,discovered) VALUES (?,?,?,?,?,?,?)',
       )
-      .run(id, n, JSON.stringify(baseline), null, null, JSON.stringify(baseline), Date.now());
-    return this.get(id)!;
+      .run(id, n, JSON.stringify(baseline), null, null, JSON.stringify(baseline), discovered);
+    const created: Metadata = {
+      id,
+      ordinal: n,
+      baseline,
+      read: null,
+      archived: null,
+      observed: baseline,
+      progress: {},
+      discovered,
+    };
+    this.metaCache.set(id, created);
+    return { ...created };
   }
   save(meta: Metadata) {
+    this.metaCache.set(meta.id, { ...meta });
     this.db
       .prepare(
         'UPDATE metadata SET read_cursor=?,archive_cursor=?,observed=?,progress=? WHERE id=?',
@@ -104,11 +156,10 @@ export class SessionStore {
     this.db.close();
   }
   file(key: string) {
-    return this.db.prepare('SELECT * FROM source_metadata WHERE key=?').get(key) as
-      | FileMetadata
-      | undefined;
+    return this.fileCache.get(key);
   }
   saveFile(file: FileMetadata) {
+    this.fileCache.set(file.key, { ...file });
     this.db
       .prepare(
         'INSERT INTO source_metadata VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET identity=excluded.identity,generation=excluded.generation,size=excluded.size,anchor=excluded.anchor',

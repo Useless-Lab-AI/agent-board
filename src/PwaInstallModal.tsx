@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { withRemoteAuthUrl } from './api.js';
+import { copyToClipboard } from './clipboard.js';
 import { useI18n } from './i18n/index.js';
 import { playSound } from './sound.js';
 import styles from './Board.module.css';
@@ -78,12 +79,12 @@ export function PwaInstallModal({
   }, [isOpen]);
 
   const handleCopyUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(window.location.href);
+    const ok = await copyToClipboard(window.location.href);
+    if (ok) {
       playSound('click');
       setCopied(true);
       setTimeout(() => setCopied(false), 2200);
-    } catch {}
+    }
   };
 
   return (

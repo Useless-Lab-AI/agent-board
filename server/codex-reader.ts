@@ -6,6 +6,17 @@ export interface ParsedRecord {
   output: boolean;
   nativeId?: string;
 }
+function isCodexSystemUserBlock(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  if (t.startsWith('<environment_context>') && t.endsWith('</environment_context>')) return true;
+  if (t.startsWith('<user_instructions>') && t.endsWith('</user_instructions>')) return true;
+  if (t.startsWith('<permissions instructions>') && t.endsWith('</permissions instructions>'))
+    return true;
+  if (/^# AGENTS\.md instructions\b/i.test(t) && t.includes('</INSTRUCTIONS>')) return true;
+  return false;
+}
+
 export function codexRecord(record: Record<string, any>): ParsedRecord {
   const result: ParsedRecord = { items: [], output: false, nativeId: record.uuid ?? record.id };
   const p = record.payload ?? {};
@@ -24,14 +35,24 @@ export function codexRecord(record: Record<string, any>): ParsedRecord {
   }
   if (record.type !== 'response_item') return result;
   if (p.type === 'message' && (p.role === 'user' || p.role === 'assistant')) {
-    const text = (Array.isArray(p.content) ? p.content : [])
-      .filter((c: any) => c.type === 'input_text' || c.type === 'output_text' || c.type === 'text')
-      .map((c: any) => c.text ?? '')
-      .join('\n');
-    if (text) {
-      if (p.role === 'user' && text.trim().startsWith('<environment_context>') && text.trim().endsWith('</environment_context>')) {
-        return result;
+    const blocks = Array.isArray(p.content) ? p.content : [];
+    const textParts: string[] = [];
+    const imageParts: string[] = [];
+    for (const c of blocks) {
+      if (c.type === 'input_text' || c.type === 'output_text' || c.type === 'text') {
+        const t = typeof c.text === 'string' ? c.text : '';
+        if (p.role === 'user' && isCodexSystemUserBlock(t)) continue;
+        if (t) textParts.push(t);
+      } else if (
+        c.type === 'input_image' &&
+        typeof c.image_url === 'string' &&
+        c.image_url.trim()
+      ) {
+        imageParts.push(`[图片: ${c.image_url.trim()}]`);
       }
+    }
+    const text = [...textParts, ...imageParts].join('\n').trim();
+    if (text) {
       result.items.push({ role: p.role, text, timestamp });
     }
   } else if (['function_call', 'custom_tool_call'].includes(p.type)) {

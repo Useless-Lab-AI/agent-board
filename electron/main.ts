@@ -140,56 +140,75 @@ async function isServerReady(port: number): Promise<boolean> {
   });
 }
 
+let startingServerPromise: Promise<number> | null = null;
+
 async function startServer(): Promise<number> {
-  const ready = await isServerReady(activePort);
-  if (ready) {
-    console.log(`[Agent Board Desktop] Reusing running server on port ${activePort}`);
-    return activePort;
-  }
+  if (startingServerPromise) return startingServerPromise;
+  startingServerPromise = (async () => {
+    try {
+      const ready = await isServerReady(activePort);
+      if (ready) {
+        console.log(`[Agent Board Desktop] Reusing running server on port ${activePort}`);
+        return activePort;
+      }
 
-  const root = getAppRoot();
-  const serverScript = path.join(root, 'dist', 'server', 'api.js');
-  const webDir = path.join(root, 'dist', 'web');
+      const root = getAppRoot();
+      const serverScript = path.join(root, 'dist', 'server', 'api.js');
+      const webDir = path.join(root, 'dist', 'web');
 
-  if (!fs.existsSync(serverScript)) {
-    throw new Error(`Server script not found at ${serverScript}. Please run npm run build first.`);
-  }
+      if (!fs.existsSync(serverScript)) {
+        throw new Error(`Server script not found at ${serverScript}. Please run npm run build first.`);
+      }
 
-  console.log(`[Agent Board Desktop] Spawning server utility process on port ${activePort}...`);
-  serverChild = utilityProcess.fork(serverScript, [], {
-    env: {
-      ...process.env,
-      AGENT_BOARD_PORT: String(activePort),
-      AGENT_BOARD_WEB_DIR: webDir,
-    },
-    stdio: 'pipe',
-  });
+      console.log(`[Agent Board Desktop] Spawning server utility process on port ${activePort}...`);
+      serverChild = utilityProcess.fork(serverScript, [], {
+        env: {
+          ...process.env,
+          AGENT_BOARD_PORT: String(activePort),
+          AGENT_BOARD_WEB_DIR: webDir,
+        },
+        stdio: 'pipe',
+      });
 
-  serverChild.stdout?.on('data', (d) => {
-    const text = d.toString().trim();
-    if (text) console.log(`[Server] ${text}`);
-  });
+      serverChild.stdout?.on('data', (d) => {
+        const text = d.toString().trim();
+        if (text) console.log(`[Server] ${text}`);
+      });
 
-  serverChild.stderr?.on('data', (d) => {
-    const text = d.toString().trim();
-    if (text) console.error(`[Server Error] ${text}`);
-  });
+      serverChild.stderr?.on('data', (d) => {
+        const text = d.toString().trim();
+        if (text) console.error(`[Server Error] ${text}`);
+      });
 
-  serverChild.on('exit', (code) => {
-    console.log(`[Server] exited with code ${code}`);
-    serverChild = null;
-  });
+      serverChild.on('exit', (code) => {
+        console.log(`[Server] exited with code ${code}`);
+        serverChild = null;
+        if (!isQuitting) {
+          setTimeout(() => {
+            if (!isQuitting) {
+              void startServer()
+                .then(() => connectEventStream())
+                .catch(() => {});
+            }
+          }, 800);
+        }
+      });
 
-  // Poll until ready
-  for (let i = 0; i < 50; i++) {
-    await new Promise((r) => setTimeout(r, 200));
-    if (await isServerReady(activePort)) {
-      console.log(`[Agent Board Desktop] Server is ready on port ${activePort}`);
-      return activePort;
+      // Poll until ready
+      for (let i = 0; i < 50; i++) {
+        await new Promise((r) => setTimeout(r, 200));
+        if (await isServerReady(activePort)) {
+          console.log(`[Agent Board Desktop] Server is ready on port ${activePort}`);
+          return activePort;
+        }
+      }
+
+      throw new Error(`Server failed to start on port ${activePort} within 10 seconds.`);
+    } finally {
+      startingServerPromise = null;
     }
-  }
-
-  throw new Error(`Server failed to start on port ${activePort} within 10 seconds.`);
+  })();
+  return startingServerPromise;
 }
 
 function showMainWindow() {
@@ -245,14 +264,26 @@ function connectEventStream() {
     res.on('end', () => {
       // Reconnect after 3 seconds if not quitting
       if (!isQuitting) {
-        setTimeout(connectEventStream, 3000);
+        setTimeout(() => {
+          if (!isQuitting) {
+            void startServer()
+              .catch(() => {})
+              .finally(() => connectEventStream());
+          }
+        }, 3000);
       }
     });
   });
 
   sseReq.on('error', () => {
     if (!isQuitting) {
-      setTimeout(connectEventStream, 5000);
+      setTimeout(() => {
+        if (!isQuitting) {
+          void startServer()
+            .catch(() => {})
+            .finally(() => connectEventStream());
+        }
+      }, 3000);
     }
   });
 }
@@ -1106,6 +1137,14 @@ ipcMain.handle('desktop:get-update-state', () => ({ ...updateState }));
 ipcMain.handle('desktop:check-updates', (_e, manual = false) => checkForAppUpdates(Boolean(manual)));
 ipcMain.handle('desktop:start-update', () => startAppUpdate());
 ipcMain.handle('desktop:install-update', () => installAppUpdate());
+ipcMain.handle('desktop:ensure-server', async () => {
+  try {
+    const port = await startServer();
+    return { ok: true, port };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+});
 
 app.on('second-instance', () => {
   showMainWindow();

@@ -27,6 +27,7 @@ export const CopyButton = memo(function CopyButton({
 
   const handleCopy = useCallback(
     async (e: React.MouseEvent) => {
+      e.preventDefault();
       e.stopPropagation();
       if (!text) return;
       const success = await copyToClipboard(text);

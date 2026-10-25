@@ -103,7 +103,10 @@ export function parseToolCall(
     }
   } else if (commands.length > 0) {
     detailType = 'terminal';
-    summary = commands[0].replace(/\r?\n/g, ' ').trim();
+    const cmdText = commands[0].replace(/\r?\n/g, ' ').trim();
+    const desc =
+      typeof parsedJson?.description === 'string' ? parsedJson.description.trim() : '';
+    summary = desc ? `${desc} · ${cmdText}` : cmdText;
     if (commands.length > 1) summary += t.tools.moreCommands(commands.length - 1);
     else if (otherCalls.length > 0) summary += t.tools.moreActions(otherCalls.length);
   } else if (otherCalls.length > 0) {

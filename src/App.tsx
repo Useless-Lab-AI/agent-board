@@ -40,8 +40,17 @@ function BoardApp() {
   const [archive, setArchive] = useState(false);
   const [total, setTotal] = useState(0);
   const [error, setError] = useState('');
+  const errorRef = useRef('');
+  errorRef.current = error;
+  const [refreshing, setRefreshing] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+  const [lastRetryTime, setLastRetryTime] = useState('');
+  const [errorPulse, setErrorPulse] = useState(0);
   const [loading, setLoading] = useState(true);
   const [connected, setConnected] = useState(false);
+  const connectedRef = useRef(false);
+  connectedRef.current = connected;
+  const reconnectStreamRef = useRef<() => void>(() => {});
   const [pages, setPages] = useState(1);
   const pagesRef = useRef(1);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -388,7 +397,7 @@ function BoardApp() {
     void refresh({ manual: true });
   };
 
-  const inFlightManual = useRef(false);
+  const inFlightManualCount = useRef(0);
 
   const toggleSound = () => {
     const next = !soundOn;
@@ -402,9 +411,14 @@ function BoardApp() {
   }, [locale]);
 
   const refresh = useCallback(
-    async ({ manual = false }: { manual?: boolean } = {}) => {
-      if (!manual && inFlightManual.current) return;
-      if (manual) inFlightManual.current = true;
+    async ({ manual = false, fromRetry = false }: { manual?: boolean; fromRetry?: boolean } = {}) => {
+      if (!manual && inFlightManualCount.current > 0) return;
+      const hadError = Boolean(errorRef.current) || fromRetry;
+      const startedAt = Date.now();
+      if (manual) {
+        inFlightManualCount.current += 1;
+        setRefreshing(true);
+      }
       const call = ++serial.current;
       try {
         const rows: SessionView[] = [];
@@ -420,12 +434,22 @@ function BoardApp() {
           if (filter) query.set('state', filter);
           if (cursor) query.set('cursor', cursor);
           else if (autoExpandRef.current) query.set('pin', autoExpandRef.current);
-          const result = await request<SessionList & { error?: string }>('/api/sessions?' + query);
+          const result = await request<SessionList & { error?: string }>(
+            '/api/sessions?' + query,
+            undefined,
+            15000,
+          );
           if ('error' in result && result.error) throw new Error(String(result.error));
           rows.push(...result.sessions);
           cursor = result.nextCursor;
           lastResult = result;
           if (!cursor) break;
+        }
+        if (manual && hadError) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < 260) {
+            await new Promise((r) => setTimeout(r, 260 - elapsed));
+          }
         }
         if (call !== serial.current || !lastResult) return;
         if (firstLoad.current && !lastResult.initializing) {
@@ -437,6 +461,10 @@ function BoardApp() {
         setTotal(lastResult.total);
         setSources(lastResult.sources);
         setError('');
+        setRetryCount(0);
+        setLastRetryTime('');
+        setConnected(true);
+        reconnectStreamRef.current();
         setDiscovering(!!lastResult.initializing);
 
         if (manual) {
@@ -496,13 +524,37 @@ function BoardApp() {
         }
         prevWaiting.current = waitingIds;
       } catch (e) {
-        if (call === serial.current) setError((e as Error).message);
+        if (manual && hadError) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < 260) {
+            await new Promise((r) => setTimeout(r, 260 - elapsed));
+          }
+        }
+        if (call === serial.current) {
+          setError((e as Error).message);
+          if (manual && (hadError || fromRetry)) {
+            setRetryCount((c) => c + 1);
+            setLastRetryTime(
+              new Date().toLocaleTimeString(locale, {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              }),
+            );
+            setErrorPulse((p) => p + 1);
+          }
+        }
       } finally {
-        if (manual) inFlightManual.current = false;
+        if (manual) {
+          inFlightManualCount.current = Math.max(0, inFlightManualCount.current - 1);
+          if (inFlightManualCount.current === 0) {
+            setRefreshing(false);
+          }
+        }
         if (call === serial.current) setLoading(false);
       }
     },
-    [archive, provider, filter, t.states, tr],
+    [archive, provider, filter, t.states, tr, locale],
   );
 
   useEffect(() => {
@@ -594,22 +646,68 @@ function BoardApp() {
   }, [discovering]);
 
   useEffect(() => {
-    const stream = new EventSource(withRemoteAuthUrl('/api/events'));
+    if (!error) return;
+    const retryPoll = setInterval(() => {
+      if (inFlightManualCount.current === 0) {
+        void refreshRef.current({ manual: false });
+      }
+    }, 5000);
+    return () => clearInterval(retryPoll);
+  }, [error]);
+
+  useEffect(() => {
+    let stream: EventSource | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    stream.onopen = () => {
-      setConnected(true);
-      void refreshRef.current({ manual: false });
+    let disposed = false;
+
+    const connect = () => {
+      if (disposed) return;
+      if (stream && stream.readyState !== EventSource.CLOSED) {
+        return;
+      }
+      if (stream) {
+        try {
+          stream.close();
+        } catch {}
+      }
+      stream = new EventSource(withRemoteAuthUrl('/api/events'));
+      stream.onopen = () => {
+        if (disposed) return;
+        setConnected(true);
+        void refreshRef.current({ manual: false });
+      };
+      stream.onerror = () => {
+        if (disposed) return;
+        setConnected(false);
+      };
+      stream.addEventListener('change', () => {
+        if (disposed) return;
+        if (!timer)
+          timer = setTimeout(() => {
+            timer = undefined;
+            void refreshRef.current({ manual: false });
+          }, 80);
+      });
     };
-    stream.onerror = () => setConnected(false);
-    stream.addEventListener('change', () => {
-      if (!timer)
-        timer = setTimeout(() => {
-          timer = undefined;
-          void refreshRef.current({ manual: false });
-        }, 80);
-    });
+
+    reconnectStreamRef.current = () => {
+      if (!stream || stream.readyState === EventSource.CLOSED) {
+        connect();
+      }
+    };
+
+    const handleOnline = () => {
+      connect();
+      void refreshRef.current({ manual: true });
+    };
+
+    connect();
+    window.addEventListener('online', handleOnline);
+
     return () => {
-      stream.close();
+      disposed = true;
+      window.removeEventListener('online', handleOnline);
+      if (stream) stream.close();
       if (timer) clearTimeout(timer);
     };
   }, []);
@@ -1050,19 +1148,32 @@ function BoardApp() {
         </label>
         <span className={styles.total}>{t.toolbar.totalSessions(total)}</span>
         <button
+          type="button"
           className={`${styles.refreshBtn} ${hasPendingReorder ? styles.refreshBtnPending : ''}`}
-          onClick={() => void refresh({ manual: true })}
+          disabled={refreshing}
+          onClick={() => {
+            playSound('click');
+            void refresh({ manual: true });
+          }}
           aria-label={t.toolbar.refreshTooltip}
           title={hasPendingReorder ? t.toolbar.refreshPendingTooltip : t.toolbar.refreshTooltip}
         >
-          {t.toolbar.refresh}
-          {hasPendingReorder && <span className={styles.pendingDot} />}
+          <span className={refreshing ? styles.spinIcon : ''} aria-hidden="true">
+            ↻
+          </span>
+          <span>{refreshing ? t.common.loading : t.toolbar.refresh.replace(/^↻\s*/, '')}</span>
+          {hasPendingReorder && !refreshing && <span className={styles.pendingDot} />}
         </button>
       </section>
       {hasPendingReorder && (
         <button
+          type="button"
           className={styles.reorderNotice}
-          onClick={() => void refresh({ manual: true })}
+          disabled={refreshing}
+          onClick={() => {
+            playSound('click');
+            void refresh({ manual: true });
+          }}
         >
           <span className={styles.pendingDot} />
           {t.toolbar.reorderNotice}
@@ -1117,8 +1228,58 @@ function BoardApp() {
           </div>
         ))}
       {error && (
-        <div className={styles.error} role="alert">
-          {error} <button onClick={() => void refresh({ manual: true })}>{t.common.retry}</button>
+        <div
+          key={errorPulse}
+          className={`${styles.error} ${errorPulse > 0 ? styles.errorShake : ''}`}
+          data-retrying={refreshing}
+          role="alert"
+        >
+          <div className={styles.errorContent}>
+            <span
+              className={`${styles.errorIcon} ${refreshing ? styles.spinIcon : ''}`}
+              aria-hidden="true"
+            >
+              {refreshing ? '↻' : '⚠️'}
+            </span>
+            <span className={styles.errorMessage}>{tr(error)}</span>
+            {retryCount > 0 && lastRetryTime && !refreshing && (
+              <span className={styles.errorMeta}>
+                {t.common.retryFailedStatus(retryCount, lastRetryTime)}
+              </span>
+            )}
+          </div>
+          <div className={styles.errorActions}>
+            <button
+              type="button"
+              className={styles.errorRetryBtn}
+              disabled={refreshing}
+              onClick={() => {
+                playSound('click');
+                void refresh({ manual: true, fromRetry: true });
+              }}
+            >
+              <span className={refreshing ? styles.spinIcon : ''} aria-hidden="true">
+                ↻
+              </span>
+              <span>{refreshing ? t.common.retrying : t.common.retry}</span>
+            </button>
+            {sessions.length > 0 && (
+              <button
+                type="button"
+                className={styles.errorDismissBtn}
+                onClick={() => {
+                  playSound('click');
+                  setError('');
+                  setRetryCount(0);
+                  setLastRetryTime('');
+                }}
+                title={t.common.dismiss}
+                aria-label={t.common.dismiss}
+              >
+                ✕
+              </button>
+            )}
+          </div>
         </div>
       )}
       {(loading || discovering) && !sessions.length ? (

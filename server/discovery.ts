@@ -36,6 +36,205 @@ export class Discovery {
     readonly roots: Source[],
     private store: SessionStore,
   ) {}
+  private async inspectFile(source: Source, file: string): Promise<SourceFile | undefined> {
+    const real = await contained(source.root, file);
+    const info = await stat(real);
+    const cached = this.files.get(real);
+    const prior = cached
+      ? {
+          size: cached.size,
+          anchor: cached.anchor,
+          generation: cached.generation,
+          identity: cached.head.__identity,
+        }
+      : this.store.file(hash(real));
+    let record = cached;
+    if (!cached || cached.size !== info.size || cached.mtime !== info.mtimeMs) {
+      const fd = await open(real, 'r');
+      let head = Buffer.alloc(Math.min(info.size, 65536));
+      let anchor = '';
+      let preserved = false;
+      try {
+        await fd.read(head, 0, head.length, 0);
+        if (head.indexOf(10) < 0 && info.size > head.length) {
+          const larger = Buffer.alloc(Math.min(info.size, 1024 * 1024));
+          await fd.read(larger, 0, larger.length, 0);
+          head = larger;
+        }
+        const tail = Buffer.alloc(Math.min(64, info.size));
+        await fd.read(tail, 0, tail.length, info.size - tail.length);
+        anchor = hash(tail);
+        if (prior && info.size >= prior.size) {
+          const anchorBytes = Buffer.alloc(Math.min(64, prior.size));
+          await fd.read(anchorBytes, 0, anchorBytes.length, prior.size - anchorBytes.length);
+          preserved = hash(anchorBytes) === prior.anchor;
+        }
+      } finally {
+        await fd.close();
+      }
+      let meta: Record<string, any> | undefined;
+      if (source.provider === 'antigravity') {
+        const rel = path.relative(source.root, real);
+        const conversationId = rel.split(path.sep)[0];
+        if (conversationId && conversationId.length <= 256) {
+          let title: string | undefined;
+          let cwd: string | undefined;
+          let timestamp: string | undefined;
+          for (const line of head.toString('utf8').split('\n')) {
+            if (!line.trim()) continue;
+            try {
+              const item = JSON.parse(line);
+              if (!timestamp && item.created_at) timestamp = item.created_at;
+              if (!title && item.type === 'USER_INPUT' && typeof item.content === 'string') {
+                const reqMatch = item.content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
+                if (reqMatch) title = reqMatch[1].trim().split('\n')[0].slice(0, 240);
+              }
+              if (!cwd && item.type === 'PLANNER_RESPONSE' && Array.isArray(item.tool_calls)) {
+                for (const tc of item.tool_calls) {
+                  const rawCwd = tc.args?.Cwd;
+                  if (typeof rawCwd === 'string' && rawCwd) {
+                    let c = '';
+                    try {
+                      c = rawCwd.startsWith('"') ? JSON.parse(rawCwd) : rawCwd;
+                    } catch {
+                      c = rawCwd.replace(/^"|"$/g, '').replace(/\\\\/g, '\\');
+                    }
+                    const lower = c.replace(/\//g, '\\').toLowerCase();
+                    if (
+                      c &&
+                      !lower.includes('\\.claude\\') &&
+                      !lower.includes('\\.codex\\') &&
+                      !lower.includes('\\.gemini\\') &&
+                      !lower.includes('\\documents\\codex\\')
+                    ) {
+                      cwd = c;
+                      break;
+                    }
+                  }
+                }
+              }
+            } catch {}
+            if (title && cwd && timestamp) break;
+          }
+          const agMeta = getAntigravitySummaries(path.dirname(source.root)).get(conversationId);
+          meta = {
+            id: conversationId,
+            sessionId: conversationId,
+            cwd: agMeta?.cwd || cwd || '',
+            timestamp,
+            title: agMeta?.title || title,
+            branched: false,
+          };
+        }
+      } else {
+        for (const line of head.toString('utf8').split('\n')) {
+          try {
+            const item = JSON.parse(line);
+            if (
+              source.provider === 'codex'
+                ? item.type === 'session_meta'
+                : typeof item.sessionId === 'string'
+            ) {
+              if (source.provider === 'codex') {
+                meta = item.payload;
+                break;
+              }
+              // Claude may start with queue records that carry an ID but no cwd.
+              if (!meta) meta = item;
+              if (meta && item.sessionId === meta.sessionId) {
+                if (typeof item.cwd === 'string') meta = { ...meta, cwd: item.cwd };
+                if (item.type === 'custom-title' && typeof item.customTitle === 'string') {
+                  meta = { ...meta, title: item.customTitle };
+                } else if (item.type === 'ai-title' && typeof item.aiTitle === 'string' && !meta.title) {
+                  meta = { ...meta, title: item.aiTitle };
+                }
+                if (meta.cwd && meta.title) break;
+              }
+            }
+          } catch {}
+        }
+      }
+      if (!meta) {
+        return undefined;
+      }
+      // Keep identity metadata only, not the first Claude message body.
+      meta = {
+        id: meta.id,
+        session_id: meta.session_id,
+        sessionId: meta.sessionId,
+        cwd: meta.cwd,
+        timestamp: meta.timestamp,
+        title: typeof meta.title === 'string' ? meta.title.slice(0, 240) : undefined,
+        branched: !!meta.history_base,
+      };
+      const firstLine = head.subarray(0, Math.max(0, head.indexOf(10)));
+      let generation = hash(`${info.dev}:${info.ino}:${info.birthtimeMs}:${hash(firstLine)}`);
+      if (prior && (info.size < prior.size || !preserved))
+        generation = hash(generation + ':' + info.mtimeMs);
+      else if (prior && info.size >= prior.size) {
+        // Keep a truncate-derived generation while the same file grows.
+        const identity = `${info.dev}:${info.ino}:${info.birthtimeMs}:${hash(firstLine)}`;
+        if (preserved && prior.identity === identity) generation = prior.generation;
+      }
+      meta.__identity = `${info.dev}:${info.ino}:${info.birthtimeMs}:${hash(firstLine)}`;
+      record = {
+        path: real,
+        root: source.root,
+        key: hash(real),
+        generation,
+        size: info.size,
+        mtime: info.mtimeMs,
+        anchor,
+        head: meta,
+      };
+      if (
+        !prior ||
+        prior.generation !== generation ||
+        prior.size !== info.size ||
+        prior.anchor !== anchor
+      )
+        this.store.saveFile({
+          key: record.key,
+          identity: meta.__identity,
+          generation,
+          size: info.size,
+          anchor,
+        });
+      this.files.set(real, record);
+    }
+    return record;
+  }
+  async refreshSession(id: string, antigravityTranscriptPath?: string): Promise<NativeSession | undefined> {
+    const session = this.sessions.get(id);
+    if (!session) return undefined;
+    const nextFiles: SourceFile[] = [];
+    for (const f of session.files) {
+      try {
+        const rec = await this.inspectFile({ provider: session.provider, root: f.root }, f.path);
+        if (rec) nextFiles.push(rec);
+      } catch {
+        this.files.delete(f.path);
+      }
+    }
+    if (!nextFiles.length && session.provider === 'antigravity' && antigravityTranscriptPath) {
+      const agRoot = this.roots.find((r) => r.provider === 'antigravity')?.root;
+      if (agRoot) {
+        try {
+          const rec = await this.inspectFile(
+            { provider: 'antigravity', root: agRoot },
+            antigravityTranscriptPath,
+          );
+          if (rec) nextFiles.push(rec);
+        } catch {}
+      }
+    }
+    nextFiles.sort((a, b) => a.path.localeCompare(b.path));
+    session.files = nextFiles;
+    if (!nextFiles.length && (!session.createdAt || Date.now() - session.createdAt >= 30000)) {
+      session.diagnostics = ['原生记录暂不可用，请检查来源目录'];
+    }
+    return session;
+  }
   async scan() {
     const found = new Map<string, NativeSession>();
     const reports: typeof this.sources = [];
@@ -83,173 +282,11 @@ export class Discovery {
       };
       const inspect = async (file: string) => {
         try {
-          const real = await contained(source.root, file);
-          const info = await stat(real);
-          const cached = this.files.get(real);
-          const prior = cached
-            ? {
-                size: cached.size,
-                anchor: cached.anchor,
-                generation: cached.generation,
-                identity: cached.head.__identity,
-              }
-            : this.store.file(hash(real));
-          let record = cached;
-          if (!cached || cached.size !== info.size || cached.mtime !== info.mtimeMs) {
-            const fd = await open(real, 'r');
-            let head = Buffer.alloc(Math.min(info.size, 65536));
-            let anchor = '';
-            let preserved = false;
-            try {
-              await fd.read(head, 0, head.length, 0);
-              if (head.indexOf(10) < 0 && info.size > head.length) {
-                const larger = Buffer.alloc(Math.min(info.size, 1024 * 1024));
-                await fd.read(larger, 0, larger.length, 0);
-                head = larger;
-              }
-              const tail = Buffer.alloc(Math.min(64, info.size));
-              await fd.read(tail, 0, tail.length, info.size - tail.length);
-              anchor = hash(tail);
-              if (prior && info.size >= prior.size) {
-                const anchorBytes = Buffer.alloc(Math.min(64, prior.size));
-                await fd.read(anchorBytes, 0, anchorBytes.length, prior.size - anchorBytes.length);
-                preserved = hash(anchorBytes) === prior.anchor;
-              }
-            } finally {
-              await fd.close();
-            }
-            let meta: Record<string, any> | undefined;
-            if (source.provider === 'antigravity') {
-              const rel = path.relative(source.root, real);
-              const conversationId = rel.split(path.sep)[0];
-              if (conversationId && conversationId.length <= 256) {
-                let title: string | undefined;
-                let cwd: string | undefined;
-                let timestamp: string | undefined;
-                for (const line of head.toString('utf8').split('\n')) {
-                  if (!line.trim()) continue;
-                  try {
-                    const item = JSON.parse(line);
-                    if (!timestamp && item.created_at) timestamp = item.created_at;
-                    if (!title && item.type === 'USER_INPUT' && typeof item.content === 'string') {
-                      const reqMatch = item.content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
-                      if (reqMatch) title = reqMatch[1].trim().split('\n')[0].slice(0, 240);
-                    }
-                    if (!cwd && item.type === 'PLANNER_RESPONSE' && Array.isArray(item.tool_calls)) {
-                      for (const tc of item.tool_calls) {
-                        const rawCwd = tc.args?.Cwd;
-                        if (typeof rawCwd === 'string' && rawCwd) {
-                          let c = '';
-                          try {
-                            c = rawCwd.startsWith('"') ? JSON.parse(rawCwd) : rawCwd;
-                          } catch {
-                            c = rawCwd.replace(/^"|"$/g, '').replace(/\\\\/g, '\\');
-                          }
-                          const lower = c.replace(/\//g, '\\').toLowerCase();
-                          if (
-                            c &&
-                            !lower.includes('\\.claude\\') &&
-                            !lower.includes('\\.codex\\') &&
-                            !lower.includes('\\.gemini\\') &&
-                            !lower.includes('\\documents\\codex\\')
-                          ) {
-                            cwd = c;
-                            break;
-                          }
-                        }
-                      }
-                    }
-                  } catch {}
-                  if (title && cwd && timestamp) break;
-                }
-                const agMeta = getAntigravitySummaries(path.dirname(source.root)).get(conversationId);
-                meta = {
-                  id: conversationId,
-                  sessionId: conversationId,
-                  cwd: agMeta?.cwd || cwd || '',
-                  timestamp,
-                  title: agMeta?.title || title,
-                  branched: false,
-                };
-              }
-            } else {
-              for (const line of head.toString('utf8').split('\n')) {
-                try {
-                  const item = JSON.parse(line);
-                  if (
-                    source.provider === 'codex'
-                      ? item.type === 'session_meta'
-                      : typeof item.sessionId === 'string'
-                  ) {
-                    if (source.provider === 'codex') {
-                      meta = item.payload;
-                      break;
-                    }
-                    // Claude may start with queue records that carry an ID but no cwd.
-                    if (!meta) meta = item;
-                    if (meta && item.sessionId === meta.sessionId) {
-                      if (typeof item.cwd === 'string') meta = { ...meta, cwd: item.cwd };
-                      if (item.type === 'custom-title' && typeof item.customTitle === 'string') {
-                        meta = { ...meta, title: item.customTitle };
-                      } else if (item.type === 'ai-title' && typeof item.aiTitle === 'string' && !meta.title) {
-                        meta = { ...meta, title: item.aiTitle };
-                      }
-                      if (meta.cwd && meta.title) break;
-                    }
-                  }
-                } catch {}
-              }
-            }
-            if (!meta) {
-              errors++;
-              return;
-            }
-            // Keep identity metadata only, not the first Claude message body.
-            meta = {
-              id: meta.id,
-              session_id: meta.session_id,
-              sessionId: meta.sessionId,
-              cwd: meta.cwd,
-              timestamp: meta.timestamp,
-              title: typeof meta.title === 'string' ? meta.title.slice(0, 240) : undefined,
-              branched: !!meta.history_base,
-            };
-            const firstLine = head.subarray(0, Math.max(0, head.indexOf(10)));
-            let generation = hash(`${info.dev}:${info.ino}:${info.birthtimeMs}:${hash(firstLine)}`);
-            if (prior && (info.size < prior.size || !preserved))
-              generation = hash(generation + ':' + info.mtimeMs);
-            else if (prior && info.size >= prior.size) {
-              // Keep a truncate-derived generation while the same file grows.
-              const identity = `${info.dev}:${info.ino}:${info.birthtimeMs}:${hash(firstLine)}`;
-              if (preserved && prior.identity === identity) generation = prior.generation;
-            }
-            meta.__identity = `${info.dev}:${info.ino}:${info.birthtimeMs}:${hash(firstLine)}`;
-            record = {
-              path: real,
-              root: source.root,
-              key: hash(real),
-              generation,
-              size: info.size,
-              mtime: info.mtimeMs,
-              anchor,
-              head: meta,
-            };
-            if (
-              !prior ||
-              prior.generation !== generation ||
-              prior.size !== info.size ||
-              prior.anchor !== anchor
-            )
-              this.store.saveFile({
-                key: record.key,
-                identity: meta.__identity,
-                generation,
-                size: info.size,
-                anchor,
-              });
-            this.files.set(real, record);
+          const record = await this.inspectFile(source, file);
+          if (!record) {
+            errors++;
+            return;
           }
-          if (!record) return;
           sourceRecords.push(record);
           registerRecord(record);
         } catch {

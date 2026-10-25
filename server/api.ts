@@ -79,7 +79,10 @@ const interactions = new Interactions(codexHome, claudeHome, (id) => {
   }
 }, antigravityHome);
 let agStatuses = new Map<string, { state: SessionView['execution']; reason: string }>();
-let statuses = new Map<string, { state: SessionView['execution']; reason: string }>();
+let statuses = new Map<
+  string,
+  { state: SessionView['execution']; reason: string; updatedAt?: number; subagentRev?: string }
+>();
 let scanError: string | null = null;
 let scan: Promise<void> | undefined;
 let initialized = false;
@@ -490,105 +493,103 @@ async function reconcile() {
     pendingReconcile = true;
     return scan;
   }
+  pendingReconcile = false;
   scan = (async () => {
-    do {
-      pendingReconcile = false;
-      const before = fingerprint();
-      await discovery.scan();
-      for (const id of activityBaselines.keys())
-        if (!discovery.sessions.has(id)) activityBaselines.delete(id);
-      await titles.refresh(discovery.sessions.values());
-      statuses = await claudeStatuses(claudeHome, discovery.sessions.values());
-      agStatuses = await antigravityStatuses(antigravityHome, discovery.sessions);
-      const sorted = [...discovery.sessions.values()].sort(
-        (a, b) =>
-          Math.max(0, ...b.files.map((f) => f.mtime)) - Math.max(0, ...a.files.map((f) => f.mtime)),
-      );
-      for (const session of sorted) store.ensure(session.id, vectorOf(session));
-      const observeSession = async (session: (typeof sorted)[number]) => {
-        const meta = store.get(session.id)!;
-        try {
-          const previousBaseline = activityBaselines.get(session.id) ?? {};
-          const baseline = Object.fromEntries(
-            session.files.map((file) => [
-              file.key,
-              previousBaseline[file.key]?.generation === file.generation
-                ? previousBaseline[file.key]
-                : { generation: file.generation, offset: file.size },
-            ]),
-          );
-          activityBaselines.set(session.id, baseline);
-          let previous = observations.get(session.id);
-          if (
-            previous &&
-            session.files.length > 0 &&
-            Object.keys(previous.progress).length === session.files.length &&
-            session.files.every((f) => {
-              const p = previous!.progress[f.key];
-              return p && p.generation === f.generation && p.offset === f.size && !p.skipping;
-            })
-          ) {
-            return;
-          }
-          if (!previous && Object.keys(meta.progress).length) {
-            const seed = await events.observe(session);
-            previous = {
-              ...seed,
-              progress: meta.progress,
-              output: meta.observed,
-            };
-          }
-          let prevProgress = previous?.progress ?? {};
-          let observation = await events.observe(session, previous, baseline);
-          while (
-            session.files.some((f) => {
-              const p = observation.progress[f.key];
-              const prev = prevProgress[f.key];
-              const advancedProgress = !prev || prev.generation !== p?.generation || (p?.offset ?? 0) > prev.offset;
-              return (
-                p &&
-                p.generation === f.generation &&
-                p.offset < f.size &&
-                !p.skipping &&
-                advancedProgress
-              );
-            })
-          ) {
-            prevProgress = observation.progress;
-            observation = await events.observe(session, observation, baseline);
-          }
-          observations.set(session.id, observation);
-          const latestMeta = store.get(session.id)!;
-          const serialized = JSON.stringify(latestMeta);
-          latestMeta.observed = mergePosition(latestMeta.observed, observation.output);
-          latestMeta.progress = observation.progress;
-          if (session.files.length)
-            latestMeta.observed = Object.fromEntries(
-              Object.entries(latestMeta.observed).filter(([key]) =>
-                session.files.some((f) => f.key === key),
-              ),
-            );
-          if (latestMeta.archived && advanced(latestMeta.observed, latestMeta.archived))
-            latestMeta.archived = null;
-          if (JSON.stringify(latestMeta) !== serialized) store.save(latestMeta);
-        } catch {
-          observations.set(session.id, {
-            progress: {},
-            output: {},
-            state: 'UNKNOWN',
-            reason: '原生文件读取失败',
-            diagnostics: ['原生文件读取失败，请检查权限或来源目录'],
-          });
+    const before = fingerprint();
+    await discovery.scan();
+    for (const id of activityBaselines.keys())
+      if (!discovery.sessions.has(id)) activityBaselines.delete(id);
+    await titles.refresh(discovery.sessions.values());
+    statuses = await claudeStatuses(claudeHome, discovery.sessions.values());
+    agStatuses = await antigravityStatuses(antigravityHome, discovery.sessions);
+    const sorted = [...discovery.sessions.values()].sort(
+      (a, b) =>
+        Math.max(0, ...b.files.map((f) => f.mtime)) - Math.max(0, ...a.files.map((f) => f.mtime)),
+    );
+    for (const session of sorted) store.ensure(session.id, vectorOf(session));
+    const observeSession = async (session: (typeof sorted)[number]) => {
+      const meta = store.get(session.id)!;
+      try {
+        const previousBaseline = activityBaselines.get(session.id) ?? {};
+        const baseline = Object.fromEntries(
+          session.files.map((file) => [
+            file.key,
+            previousBaseline[file.key]?.generation === file.generation
+              ? previousBaseline[file.key]
+              : { generation: file.generation, offset: file.size },
+          ]),
+        );
+        activityBaselines.set(session.id, baseline);
+        let previous = observations.get(session.id);
+        if (
+          previous &&
+          session.files.length > 0 &&
+          Object.keys(previous.progress).length === session.files.length &&
+          session.files.every((f) => {
+            const p = previous!.progress[f.key];
+            return p && p.generation === f.generation && p.offset === f.size && !p.skipping;
+          })
+        ) {
+          return;
         }
-      };
-      for (let i = 0; i < sorted.length; i += 16)
-        await Promise.all(sorted.slice(i, i + 16).map(observeSession));
-      scanError = null;
-      initialized = true;
-      const after = fingerprint();
-      if (after !== before) broadcast('change', {});
-      checkAndDispatchPushNotifications();
-    } while (pendingReconcile);
+        if (!previous && Object.keys(meta.progress).length) {
+          const seed = await events.observe(session);
+          previous = {
+            ...seed,
+            progress: meta.progress,
+            output: meta.observed,
+          };
+        }
+        let prevProgress = previous?.progress ?? {};
+        let observation = await events.observe(session, previous, baseline);
+        while (
+          session.files.some((f) => {
+            const p = observation.progress[f.key];
+            const prev = prevProgress[f.key];
+            const advancedProgress = !prev || prev.generation !== p?.generation || (p?.offset ?? 0) > prev.offset;
+            return (
+              p &&
+              p.generation === f.generation &&
+              p.offset < f.size &&
+              !p.skipping &&
+              advancedProgress
+            );
+          })
+        ) {
+          prevProgress = observation.progress;
+          observation = await events.observe(session, observation, baseline);
+        }
+        observations.set(session.id, observation);
+        const latestMeta = store.get(session.id)!;
+        const serialized = JSON.stringify(latestMeta);
+        latestMeta.observed = mergePosition(latestMeta.observed, observation.output);
+        latestMeta.progress = observation.progress;
+        if (session.files.length)
+          latestMeta.observed = Object.fromEntries(
+            Object.entries(latestMeta.observed).filter(([key]) =>
+              session.files.some((f) => f.key === key),
+            ),
+          );
+        if (latestMeta.archived && advanced(latestMeta.observed, latestMeta.archived))
+          latestMeta.archived = null;
+        if (JSON.stringify(latestMeta) !== serialized) store.save(latestMeta);
+      } catch {
+        observations.set(session.id, {
+          progress: {},
+          output: {},
+          state: 'UNKNOWN',
+          reason: '原生文件读取失败',
+          diagnostics: ['原生文件读取失败，请检查权限或来源目录'],
+        });
+      }
+    };
+    for (let i = 0; i < sorted.length; i += 16)
+      await Promise.all(sorted.slice(i, i + 16).map(observeSession));
+    scanError = null;
+    initialized = true;
+    const after = fingerprint();
+    if (after !== before) broadcast('change', {});
+    checkAndDispatchPushNotifications();
   })()
     .catch(() => {
       scanError = '来源扫描失败，请检查文件权限与应用数据目录';
@@ -596,6 +597,10 @@ async function reconcile() {
     })
     .finally(() => {
       scan = undefined;
+      if (pendingReconcile) {
+        pendingReconcile = false;
+        scheduleReconcile(200);
+      }
     });
   return scan;
 }
@@ -680,7 +685,19 @@ function initRootWatchers() {
   }
   for (const dir of watchDirs) {
     try {
-      const w = watch(dir, { recursive: true }, () => {
+      const w = watch(dir, { recursive: true }, (_eventType, filename) => {
+        if (filename) {
+          const lower = filename.toLowerCase();
+          if (
+            lower.endsWith('-shm') ||
+            lower.endsWith('-wal') ||
+            lower.endsWith('-journal') ||
+            lower.endsWith('.lock') ||
+            lower.endsWith('.tmp')
+          ) {
+            return;
+          }
+        }
         scheduleReconcile(80);
       });
       w.on('error', () => {});
@@ -758,6 +775,7 @@ function view(id: string): SessionView {
     updatedAt: Math.max(
       s.files.length ? Math.max(0, ...s.files.map((f) => f.mtime)) : (s.createdAt ?? 0),
       obs?.activity?.lastOutputAt ?? 0,
+      (live as { updatedAt?: number } | undefined)?.updatedAt ?? 0,
     ),
     diagnostics: [
       ...s.diagnostics,
@@ -797,7 +815,7 @@ const server = createServer(async (req, res) => {
     res.setHeader('Referrer-Policy', 'same-origin');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; font-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+      "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob:; connect-src 'self'; font-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
     );
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       if (!initialized) {
@@ -893,6 +911,10 @@ const server = createServer(async (req, res) => {
         const result = interaction[3] === 'send' ? await interactions.send(session, body)
           : interaction[3] === 'decision' ? await interactions.decision(session.id, body)
           : await interactions.interrupt(session.id, body);
+        if (interaction[3] === 'send') {
+          broadcast('change', {});
+          scheduleReconcile(120);
+        }
         res.end(JSON.stringify(result)); return;
       }
       throw new HttpError(405, '交互操作不支持此方法');
@@ -983,6 +1005,72 @@ const server = createServer(async (req, res) => {
 
       throw new HttpError(405, '附件操作不支持此方法');
     }
+    const sessionImageMatch = url.pathname.match(/^\/api\/sessions\/([a-f0-9]{24})\/image$/);
+    if (req.method === 'GET' && sessionImageMatch) {
+      if (!initialized) await reconcile();
+      const session = discovery.sessions.get(sessionImageMatch[1]);
+      if (!session) throw new HttpError(404, '原生会话不存在');
+      const rawParam = url.searchParams.get('path')?.trim() ?? '';
+      if (!rawParam) throw new HttpError(400, '缺少图片路径参数');
+
+      let candidate = rawParam.replace(/^<|>$/g, '').trim();
+      if (/^file:\/\//i.test(candidate)) {
+        try {
+          const parsedUrl = new URL(candidate);
+          candidate = decodeURIComponent(parsedUrl.pathname);
+        } catch {
+          candidate = candidate.replace(/^file:\/\/\/?/i, '');
+          try {
+            candidate = decodeURIComponent(candidate);
+          } catch {}
+        }
+      } else {
+        try {
+          candidate = decodeURIComponent(candidate);
+        } catch {}
+      }
+      candidate = candidate.replace(/[?#].*$/, '');
+      if (process.platform === 'win32' && /^\/[A-Za-z]:[\/\\]/.test(candidate)) {
+        candidate = candidate.slice(1);
+      }
+
+      const isWinDrive = /^[A-Za-z]:[\/\\]/.test(candidate);
+      const resolvedPath =
+        path.isAbsolute(candidate) || isWinDrive
+          ? path.resolve(candidate)
+          : path.resolve(session.cwd || process.cwd(), candidate);
+
+      const imageMimeMap: Record<string, string> = {
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.gif': 'image/gif',
+        '.webp': 'image/webp',
+        '.svg': 'image/svg+xml',
+        '.bmp': 'image/bmp',
+        '.ico': 'image/x-icon',
+        '.avif': 'image/avif',
+      };
+      const ext = path.extname(resolvedPath).toLowerCase();
+      const mimeType = imageMimeMap[ext];
+      if (!mimeType) {
+        throw new HttpError(403, '仅允许读取受支持的图片格式');
+      }
+      if (!existsSync(resolvedPath)) {
+        throw new HttpError(404, '未找到图片文件');
+      }
+      const st = await stat(resolvedPath);
+      if (!st.isFile()) {
+        throw new HttpError(404, '目标路径不是有效图片文件');
+      }
+      if (st.size > 50 * 1024 * 1024) {
+        throw new HttpError(413, '图片文件超过 50MB 上限');
+      }
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.end(await readFile(resolvedPath));
+      return;
+    }
     const match = url.pathname.match(/^\/api\/sessions\/([a-f0-9]{24})\/events$/);
     if (req.method === 'GET' && match) {
       if (!initialized) await reconcile();
@@ -997,27 +1085,25 @@ const server = createServer(async (req, res) => {
             needsReconcile = true;
             break;
           }
-        } catch {}
-      }
-      if (needsReconcile) {
-        await reconcile();
-        session = discovery.sessions.get(match[1]);
-        if (!session) throw new HttpError(404, '原生会话不存在');
-      }
-
-      if (session.provider === 'antigravity' && !session.files.length) {
-        const tPath = path.join(
-          antigravityHome,
-          'brain',
-          session.nativeId,
-          '.system_generated',
-          'logs',
-          'transcript.jsonl',
-        );
-        if (existsSync(tPath)) {
-          await reconcile();
-          session = discovery.sessions.get(match[1]) ?? session;
+        } catch {
+          needsReconcile = true;
+          break;
         }
+      }
+      const tPath =
+        session.provider === 'antigravity' && !session.files.length
+          ? path.join(
+              antigravityHome,
+              'brain',
+              session.nativeId,
+              '.system_generated',
+              'logs',
+              'transcript.jsonl',
+            )
+          : undefined;
+      if (needsReconcile || (tPath && existsSync(tPath))) {
+        session = (await discovery.refreshSession(session.id, tPath)) ?? session;
+        scheduleReconcile(80);
       }
 
       const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? 100)));

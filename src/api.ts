@@ -115,7 +115,17 @@ function tryFallbackToLanOrigin(): boolean {
   }
 }
 
-export async function request<T>(url: string, body?: unknown): Promise<T> {
+function isRawNetworkError(err: unknown): boolean {
+  const msg = (err as Error)?.message ?? String(err ?? '');
+  return (
+    /failed to fetch/i.test(msg) ||
+    /load failed/i.test(msg) ||
+    /networkerror/i.test(msg) ||
+    /fetch failed/i.test(msg)
+  );
+}
+
+export async function request<T>(url: string, body?: unknown, timeoutMs?: number): Promise<T> {
   const token = getRemoteToken();
   const headers: Record<string, string> = {};
   if (token) {
@@ -125,20 +135,90 @@ export async function request<T>(url: string, body?: unknown): Promise<T> {
     headers['Content-Type'] = 'application/json';
     headers['X-Agent-Board'] = '1';
   }
-  const response = await fetch(
-    url,
-    body === undefined
-      ? Object.keys(headers).length > 0
-        ? { headers }
-        : undefined
-      : {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(body),
-        },
-  );
+  const effectiveTimeout = timeoutMs ?? (body === undefined ? 15000 : 30000);
+  const isTunnelHost =
+    typeof window !== 'undefined' &&
+    /(\.lhr\.life|\.trycloudflare\.com|\.ngrok-free\.app|\.loca\.lt)$/i.test(
+      window.location.hostname,
+    );
 
-  const rawText = await response.text();
+  const attemptFetch = async (): Promise<{ response: Response; rawText: string }> => {
+    const controller = effectiveTimeout > 0 ? new AbortController() : undefined;
+    let timedOut = false;
+    const timer =
+      controller && effectiveTimeout > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort(new Error('请求超时，请稍后重试'));
+          }, effectiveTimeout)
+        : undefined;
+    try {
+      const init: RequestInit = {
+        cache: 'no-store',
+      };
+      if (Object.keys(headers).length > 0) {
+        init.headers = headers;
+      }
+      if (body !== undefined) {
+        init.method = 'POST';
+        init.body = JSON.stringify(body);
+      }
+      if (controller) {
+        init.signal = controller.signal;
+      }
+      const response = await fetch(url, init);
+      const rawText = await response.text();
+      return { response, rawText };
+    } catch (err) {
+      if (timedOut) {
+        throw new Error('请求超时，请稍后重试');
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  let response: Response;
+  let rawText: string;
+  try {
+    ({ response, rawText } = await attemptFetch());
+  } catch (firstErr) {
+    if (isRawNetworkError(firstErr)) {
+      if (isTunnelHost) {
+        const switched = tryFallbackToLanOrigin();
+        throw new Error(
+          switched
+            ? '临时 HTTPS 隧道已断开，正在自动切回局域网直连...'
+            : '临时公网隧道已断开（no tunnel），请使用局域网地址访问或重新开启隧道',
+        );
+      }
+      const desktopApi = typeof window !== 'undefined' ? (window as any).agentBoardDesktop : null;
+      const hasDesktopEnsure = desktopApi && typeof desktopApi.ensureServer === 'function';
+      if (hasDesktopEnsure) {
+        try {
+          await desktopApi.ensureServer();
+        } catch {}
+      }
+      if (body === undefined || hasDesktopEnsure) {
+        await new Promise((r) => setTimeout(r, 180));
+        try {
+          ({ response, rawText } = await attemptFetch());
+        } catch (retryErr) {
+          if (isRawNetworkError(retryErr)) {
+            throw new Error(
+              '无法连接到本地服务 (Failed to fetch)，请检查后台服务是否运行或网络连接',
+            );
+          }
+          throw retryErr;
+        }
+      } else {
+        throw new Error('无法连接到本地服务 (Failed to fetch)，请检查后台服务是否运行或网络连接');
+      }
+    } else {
+      throw firstErr;
+    }
+  }
   let result: any = null;
   let isJson = false;
   if (rawText) {
@@ -211,7 +291,7 @@ export async function readPage<T>(url: string): Promise<T> {
   if (active >= 4) await new Promise<void>((resolve) => waiting.push(resolve));
   active++;
   try {
-    return await request<T>(url);
+    return await request<T>(url, undefined, 15000);
   } finally {
     active--;
     waiting.shift()?.();

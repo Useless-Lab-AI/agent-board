@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { request, withRemoteAuthUrl } from './api.js';
+import { copyToClipboard } from './clipboard.js';
 import { QrCode } from './QrCode.js';
 import { useI18n } from './i18n/index.js';
 import { playSound } from './sound.js';
@@ -146,12 +147,12 @@ export function RemoteControlModal({
   }, [baseUrl, status?.token, sessionId]);
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(pairingUrl);
+    const ok = await copyToClipboard(pairingUrl);
+    if (ok) {
       playSound('click');
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    } catch {}
+    }
   };
 
   const handleToggleEnabled = async (nextEnabled: boolean) => {

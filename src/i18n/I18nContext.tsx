@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useMemo, type ReactNode } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState, useMemo, type ReactNode } from 'react';
 import type { SupportedLocale, LocaleInfo, Translations } from './types.js';
 import { zhCN } from './locales/zh-CN.js';
 import { zhTW } from './locales/zh-TW.js';
@@ -54,12 +54,12 @@ function getInitialLocale(): SupportedLocale {
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<SupportedLocale>(getInitialLocale);
 
-  const setLocale = (newLocale: SupportedLocale) => {
+  const setLocale = useCallback((newLocale: SupportedLocale) => {
     setLocaleState(newLocale);
     try {
       localStorage.setItem(LOCAL_STORAGE_KEY, newLocale);
     } catch {}
-  };
+  }, []);
 
   const t = useMemo(() => translationsMap[locale] ?? zhCN, [locale]);
 
@@ -71,28 +71,34 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     }
   }, [locale, t]);
 
-  const formatTime = (
-    date: Date | number | string,
-    options: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit' },
-  ) => {
-    try {
-      const d = typeof date === 'object' ? date : new Date(date);
-      return d.toLocaleTimeString(locale, options);
-    } catch {
-      return String(date);
-    }
-  };
+  const formatTime = useCallback(
+    (
+      date: Date | number | string,
+      options: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit' },
+    ) => {
+      try {
+        const d = typeof date === 'object' ? date : new Date(date);
+        return d.toLocaleTimeString(locale, options);
+      } catch {
+        return String(date);
+      }
+    },
+    [locale],
+  );
 
-  const tr = (text?: string) => translateDynamicText(text, locale);
+  const tr = useCallback((text?: string) => translateDynamicText(text, locale), [locale]);
 
-  const value: I18nContextValue = {
-    locale,
-    setLocale,
-    t,
-    tr,
-    availableLocales: AVAILABLE_LOCALES,
-    formatTime,
-  };
+  const value: I18nContextValue = useMemo(
+    () => ({
+      locale,
+      setLocale,
+      t,
+      tr,
+      availableLocales: AVAILABLE_LOCALES,
+      formatTime,
+    }),
+    [locale, setLocale, t, tr, formatTime],
+  );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }

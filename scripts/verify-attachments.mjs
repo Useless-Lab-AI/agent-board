@@ -145,6 +145,24 @@ try {
   const draftExistsAfterDelete = await fs.stat(draftAttachment.localPath).then(() => true).catch(() => false);
   assert.equal(draftExistsAfterDelete, false, 'Draft file must be deleted from disk');
 
+  console.log('6.4 Testing GET local session image proxy (/api/sessions/:id/image)...');
+  const localImgPath = path.join(root, 'local-preview.png');
+  await fs.writeFile(localImgPath, Buffer.from(pngBase64, 'base64'));
+  const slashDrivePath = '/' + localImgPath.replace(/\\/g, '/');
+  const imgProxyRes1 = await fetch(
+    `${base}/api/sessions/${testSession.id}/image?path=${encodeURIComponent(slashDrivePath)}`,
+  );
+  assert.equal(imgProxyRes1.status, 200);
+  assert.equal(imgProxyRes1.headers.get('content-type'), 'image/png');
+  const imgProxyRes2 = await fetch(
+    `${base}/api/sessions/${testSession.id}/image?path=${encodeURIComponent('local-preview.png')}`,
+  );
+  assert.equal(imgProxyRes2.status, 200);
+  const imgProxyForbidden = await fetch(
+    `${base}/api/sessions/${testSession.id}/image?path=${encodeURIComponent('package.json')}`,
+  );
+  assert.equal(imgProxyForbidden.status, 403, 'Non-image files must be rejected with 403');
+
   console.log('7. Testing Interactions multimodal prompt formatting logic...');
   const { Interactions } = await import('../dist/server/interaction.js');
   let sentPrompt = '';

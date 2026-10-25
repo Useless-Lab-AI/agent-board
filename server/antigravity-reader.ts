@@ -202,10 +202,16 @@ export async function antigravityStatuses(
   const result = new Map<string, { state: Execution; reason: string }>();
   try {
     const summaries = getAntigravitySummaries(antigravityHome);
+    const byNativeId = new Map<string, NativeSession>();
+    if (sessions) {
+      for (const s of sessions.values()) {
+        if (s.provider === 'antigravity') {
+          byNativeId.set(s.nativeId, s);
+        }
+      }
+    }
     for (const [id, summary] of summaries) {
-      const session =
-        sessions?.get(id) ||
-        (sessions ? [...sessions.values()].find((s) => s.nativeId === id) : undefined);
+      const session = sessions?.get(id) || byNativeId.get(id);
       const transcriptPath =
         session?.files[0]?.path ||
         path.join(antigravityHome, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');

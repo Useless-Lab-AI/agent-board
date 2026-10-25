@@ -1,9 +1,66 @@
 import { open, readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { contained } from './security.js';
+import { contained, hash } from './security.js';
 import type { Execution } from '../shared/types.js';
 import type { ParsedRecord } from './codex-reader.js';
 import type { NativeSession } from './discovery.js';
+
+export interface ClaudeSubagentFile {
+  path: string;
+  root: string;
+  key: string;
+  generation: string;
+  size: number;
+  mtime: number;
+  agentId: string;
+  desc: string;
+}
+
+export async function getClaudeSubagentFiles(
+  session: NativeSession,
+): Promise<ClaudeSubagentFile[]> {
+  if (session.provider !== 'claude' || !session.files.length) return [];
+  const mainFile = session.files[0];
+  const subagentsDir = path.join(path.dirname(mainFile.path), session.nativeId, 'subagents');
+  let names: string[];
+  try {
+    names = await readdir(subagentsDir);
+  } catch {
+    return [];
+  }
+  const jsonls = names.filter((n) => n.startsWith('agent-') && n.endsWith('.jsonl'));
+  const results: ClaudeSubagentFile[] = [];
+  for (const name of jsonls) {
+    try {
+      const real = await contained(mainFile.root, path.join(subagentsDir, name));
+      const info = await stat(real);
+      if (!info.isFile() || info.size <= 0) continue;
+      const agentId = name.slice('agent-'.length, -'.jsonl'.length);
+      let desc = '';
+      try {
+        const metaPath = await contained(
+          mainFile.root,
+          path.join(subagentsDir, `agent-${agentId}.meta.json`),
+        );
+        const meta = JSON.parse(await readFile(metaPath, 'utf8'));
+        if (typeof meta.description === 'string') desc = meta.description;
+      } catch {}
+      results.push({
+        path: real,
+        root: mainFile.root,
+        key: hash(real),
+        generation: hash(`${info.dev}:${info.ino}:${info.birthtimeMs}`),
+        size: info.size,
+        mtime: info.mtimeMs,
+        agentId,
+        desc,
+      });
+    } catch {}
+  }
+  results.sort((a, b) => a.mtime - b.mtime || a.path.localeCompare(b.path));
+  return results;
+}
+
 export function claudeRecord(record: Record<string, any>): ParsedRecord {
   const result: ParsedRecord = { items: [], output: false, nativeId: record.uuid };
   const message = record.message ?? {};
@@ -15,6 +72,14 @@ export function claudeRecord(record: Record<string, any>): ParsedRecord {
   if (record.type === 'system' && record.subtype === 'api_error')
     return { ...result, state: 'FAILED', reason: '原生 API 错误记录', output: true };
   if (record.type !== 'user' && record.type !== 'assistant') return result;
+  if (
+    record.isSidechain &&
+    record.parentUuid === null &&
+    record.type === 'user' &&
+    typeof message.content === 'string'
+  ) {
+    return result;
+  }
   const content =
     typeof message.content === 'string'
       ? [{ type: 'text', text: message.content }]
@@ -24,6 +89,19 @@ export function claudeRecord(record: Record<string, any>): ParsedRecord {
   for (const block of content) {
     if (block.type === 'text' && typeof block.text === 'string')
       result.items.push({ role: record.type, text: block.text, timestamp: record.timestamp });
+    if (
+      block.type === 'image' &&
+      block.source?.type === 'base64' &&
+      typeof block.source?.data === 'string'
+    ) {
+      const mediaType =
+        typeof block.source.media_type === 'string' ? block.source.media_type : 'image/png';
+      result.items.push({
+        role: record.type,
+        text: `[图片: data:${mediaType};base64,${block.source.data}]`,
+        timestamp: record.timestamp,
+      });
+    }
     if (block.type === 'tool_use')
       result.items.push({
         role: 'tool',
@@ -36,9 +114,9 @@ export function claudeRecord(record: Record<string, any>): ParsedRecord {
         typeof block.content === 'string'
           ? block.content
           : (Array.isArray(block.content) ? block.content : [])
-              .filter((c: any) => c.type === 'text')
-              .map((c: any) => c.text)
-              .join('\n');
+            .filter((c: any) => c.type === 'text')
+            .map((c: any) => c.text)
+            .join('\n');
       result.items.push({
         role: 'tool',
         label: block.is_error ? '工具错误' : '工具结果',
@@ -55,7 +133,8 @@ export function claudeRecord(record: Record<string, any>): ParsedRecord {
   if (
     record.type === 'assistant' &&
     message.stop_reason === 'end_turn' &&
-    !record.isApiErrorMessage
+    !record.isApiErrorMessage &&
+    !record.isSidechain
   ) {
     result.state = 'COMPLETED';
     result.reason = '原生 assistant end_turn';
@@ -65,33 +144,42 @@ export function claudeRecord(record: Record<string, any>): ParsedRecord {
 }
 async function getClaudeActiveSubagent(
   subagentsDir: string,
-): Promise<{ desc: string; lastAction: string } | null> {
+): Promise<{
+  desc: string;
+  lastAction: string;
+  mtimeMs: number;
+  rev: string;
+  isRecent: boolean;
+} | null> {
   try {
     const files = await readdir(subagentsDir);
-    const metas = files.filter((f) => f.endsWith('.meta.json'));
-    let newest: { mf: string; jsonlPath: string; mtimeMs: number; size: number } | null = null;
-    for (const mf of metas) {
-      const jsonlPath = path.join(subagentsDir, mf.replace('.meta.json', '.jsonl'));
+    const jsonls = files.filter((f) => f.endsWith('.jsonl'));
+    let newest: { jsonlName: string; jsonlPath: string; mtimeMs: number; size: number } | null =
+      null;
+    for (const jf of jsonls) {
+      const jsonlPath = path.join(subagentsDir, jf);
       try {
         const st = await stat(jsonlPath);
         if (!newest || st.mtimeMs > newest.mtimeMs) {
-          newest = { mf, jsonlPath, mtimeMs: st.mtimeMs, size: st.size };
+          newest = { jsonlName: jf, jsonlPath, mtimeMs: st.mtimeMs, size: st.size };
         }
       } catch {}
     }
-    if (!newest || Date.now() - newest.mtimeMs > 30 * 60 * 1000) return null;
+    if (!newest) return null;
+    const isRecent = Date.now() - newest.mtimeMs <= 30 * 60 * 1000;
     let desc = '';
     try {
-      const meta = JSON.parse(await readFile(path.join(subagentsDir, newest.mf), 'utf8'));
+      const mf = newest.jsonlName.replace(/\.jsonl$/, '.meta.json');
+      const meta = JSON.parse(await readFile(path.join(subagentsDir, mf), 'utf8'));
       desc = typeof meta.description === 'string' ? meta.description : '';
     } catch {}
 
     let lastAction = '';
-    if (newest.size > 0) {
+    if (newest.size > 0 && isRecent) {
       try {
         const fd = await open(newest.jsonlPath, 'r');
         try {
-          const bufSize = Math.min(newest.size, 4096);
+          const bufSize = Math.min(newest.size, 8192);
           const buf = Buffer.alloc(bufSize);
           await fd.read(buf, 0, bufSize, newest.size - bufSize);
           const lines = buf.toString('utf8').trim().split('\n');
@@ -101,7 +189,9 @@ async function getClaudeActiveSubagent(
               if (rec.message?.content && Array.isArray(rec.message.content)) {
                 const tu = rec.message.content.find((c: any) => c.type === 'tool_use');
                 if (tu?.name) {
-                  lastAction = String(tu.name);
+                  const actionDesc =
+                    typeof tu.input?.description === 'string' ? tu.input.description.trim() : '';
+                  lastAction = actionDesc ? `${tu.name}: ${actionDesc}` : String(tu.name);
                   break;
                 }
               }
@@ -112,7 +202,13 @@ async function getClaudeActiveSubagent(
         }
       } catch {}
     }
-    return { desc, lastAction };
+    return {
+      desc,
+      lastAction,
+      mtimeMs: newest.mtimeMs,
+      rev: `${newest.jsonlName}:${newest.size}:${Math.floor(newest.mtimeMs)}`,
+      isRecent,
+    };
   } catch {
     return null;
   }
@@ -121,14 +217,18 @@ async function getClaudeActiveSubagent(
 export async function claudeStatuses(
   home: string,
   sessions?: Iterable<NativeSession>,
-): Promise<Map<string, { state: Execution; reason: string }>> {
-  const result = new Map<string, { state: Execution; reason: string }>();
+): Promise<Map<string, { state: Execution; reason: string; updatedAt?: number; subagentRev?: string }>> {
+  const result = new Map<
+    string,
+    { state: Execution; reason: string; updatedAt?: number; subagentRev?: string }
+  >();
   const root = path.join(home, 'sessions');
+  const sessionList = sessions ? [...sessions] : [];
   let names: string[];
   try {
     names = await readdir(root);
   } catch {
-    return result;
+    names = [];
   }
   for (const name of names.filter((n) => n.endsWith('.json'))) {
     try {
@@ -156,23 +256,31 @@ export async function claudeStatuses(
       const state = mapping[record.status];
       if (state) {
         let reason = state === 'RUNNING' ? 'Claude 正在执行中' : '原生 Claude 进程存活且处于就绪状态';
-        if (state === 'RUNNING' && sessions) {
-          const session = [...sessions].find((s) => s.nativeId === record.sessionId);
+        let updatedAt: number | undefined;
+        let subagentRev: string | undefined;
+        if (sessionList.length > 0) {
+          const session = sessionList.find((s) => s.nativeId === record.sessionId);
           if (session && session.files[0]) {
             const projectDir = path.dirname(session.files[0].path);
             const subagentsDir = path.join(projectDir, record.sessionId, 'subagents');
             const subStatus = await getClaudeActiveSubagent(subagentsDir);
             if (subStatus) {
-              const actionStr = subStatus.lastAction ? ` (${subStatus.lastAction})` : '';
-              reason = subStatus.desc
-                ? `Claude 正在运行子智能体: ${subStatus.desc}${actionStr}`
-                : `Claude 正在执行中${actionStr}`;
+              updatedAt = subStatus.mtimeMs;
+              subagentRev = subStatus.rev;
+              if (state === 'RUNNING' && subStatus.isRecent) {
+                const actionStr = subStatus.lastAction ? ` (${subStatus.lastAction})` : '';
+                reason = subStatus.desc
+                  ? `Claude 正在运行子智能体: ${subStatus.desc}${actionStr}`
+                  : `Claude 正在执行中${actionStr}`;
+              }
             }
           }
         }
         result.set(record.sessionId, {
           state,
           reason,
+          ...(updatedAt ? { updatedAt } : {}),
+          ...(subagentRev ? { subagentRev } : {}),
         });
       }
     } catch {

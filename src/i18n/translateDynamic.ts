@@ -224,9 +224,9 @@ const EXACT_MAP: Record<string, { 'zh-TW': string; 'en-US': string; 'ja-JP': str
     'ja-JP': 'このセッションは現在閲覧専用モードです。元のクライアントで続行してください。',
   },
   'content truncated: size limit exceeded（原生记录超过 256 KiB）': {
-    'zh-TW': 'content truncated: size limit exceeded（原生記錄超過 256 KiB）',
-    'en-US': 'Content truncated: size limit exceeded (native record exceeds 256 KiB)',
-    'ja-JP': 'content truncated: size limit exceeded（ネイティブ記録が 256 KiB を超過）',
+    'zh-TW': '單條記錄內容過大（超過 256 KB），已自動摺疊；可在原用戶端查看完整內容',
+    'en-US': 'Single record exceeds 256 KB and was collapsed; view full content in the original client',
+    'ja-JP': '単一記録が 256 KB を超えたため折りたたまれました。元のクライアントで全文を確認できます',
   },
   '原生记录无法解析；此行未作为有效内容处理': {
     'zh-TW': '原生記錄無法解析；此行未作為有效內容處理',
@@ -234,9 +234,9 @@ const EXACT_MAP: Record<string, { 'zh-TW': string; 'en-US': string; 'ja-JP': str
     'ja-JP': 'ネイティブ記録を解析できません。この行は無視されました',
   },
   'content truncated: size limit exceeded（读取窗口内没有完整记录；继续加载更早内容）': {
-    'zh-TW': 'content truncated: size limit exceeded（讀取視窗內沒有完整記錄；繼續載入更早內容）',
-    'en-US': 'Content truncated: size limit exceeded (no complete record in read window; load earlier history)',
-    'ja-JP': 'content truncated: size limit exceeded（読み込みウィンドウ内に完全な記録がありません。前の履歴を読み込んでください）',
+    'zh-TW': '目前讀取視窗內包含超長記錄，請點擊上方「載入更早記錄」繼續瀏覽',
+    'en-US': 'Current read window contains an oversized record; click "Load earlier" above to continue',
+    'ja-JP': '現在の読み込み範囲に長大な記録が含まれています。上の「前の記録を読み込む」をクリックしてください',
   },
   '原生上下文已压缩；压缩前后历史的完整顺序无法确认': {
     'zh-TW': '原生上下文已壓縮；壓縮前後歷史的完整順序無法確認',
@@ -263,13 +263,36 @@ const EXACT_MAP: Record<string, { 'zh-TW': string; 'en-US': string; 'ja-JP': str
     'en-US': 'Native turn aborted',
     'ja-JP': 'ネイティブターンが中断されました',
   },
+  '无法连接到本地服务 (Failed to fetch)，请检查后台服务是否运行或网络连接': {
+    'zh-TW': '無法連線到本地服務 (Failed to fetch)，請檢查背景服務是否執行或網路連線',
+    'en-US': 'Unable to connect to local service (Failed to fetch). Please check if the service is running.',
+    'ja-JP': 'ローカルサービスに接続できません (Failed to fetch)。サービスが起動しているか確認してください。',
+  },
+  '请求超时，请稍后重试': {
+    'zh-TW': '請求逾時，請稍後重試',
+    'en-US': 'Request timed out. Please try again.',
+    'ja-JP': 'リクエストがタイムアウトしました。再試行してください。',
+  },
+};
+
+const ZH_CN_REWRITE_MAP: Record<string, string> = {
+  'content truncated: size limit exceeded（原生记录超过 256 KiB）':
+    '单条记录内容过大（超过 256 KB），已自动折叠；可在原客户端查看完整内容',
+  'content truncated: size limit exceeded（读取窗口内没有完整记录；继续加载更早内容）':
+    '当前读取窗口内包含超长记录，请点击上方「加载更早记录」继续浏览',
 };
 
 export function translateDynamicText(text: string | undefined, locale: SupportedLocale): string {
   if (!text) return '';
-  if (locale === 'zh-CN') return text;
+  const normalized =
+    text === 'Failed to fetch' ||
+    text === 'Load failed' ||
+    text === 'NetworkError when attempting to fetch resource.'
+      ? '无法连接到本地服务 (Failed to fetch)，请检查后台服务是否运行或网络连接'
+      : text;
+  if (locale === 'zh-CN') return ZH_CN_REWRITE_MAP[normalized] ?? normalized;
 
-  const exact = EXACT_MAP[text];
+  const exact = EXACT_MAP[normalized];
   if (exact) return exact[locale];
 
   // Pattern: 未命名会话 · <id>

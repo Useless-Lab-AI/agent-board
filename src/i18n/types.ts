@@ -14,11 +14,16 @@ export interface Translations {
     enUS: string;
     jaJP: string;
     retry: string;
+    retrying: string;
     loading: string;
     copy: string;
     copied: string;
     copyContent: string;
     reload: string;
+    reloading: string;
+    dismiss: string;
+    networkError: string;
+    retryFailedStatus: (count: number, time: string) => string;
     theme: string;
     themeSystem: string;
     themeLight: string;

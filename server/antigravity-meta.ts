@@ -103,6 +103,11 @@ export function getAntigravitySummaries(
   }
 }
 
+const transcriptTailCache = new Map<
+  string,
+  { size: number; mtimeMs: number; obj: any | null }
+>();
+
 /**
  * Fast real-time transcript tail inspector (reads only the last 8 KiB).
  * Directly reflects the actual turn state without SQLite WAL or debouncing lag.
@@ -113,75 +118,83 @@ export function getAntigravityTranscriptStatus(
   try {
     const st = statSync(transcriptPath);
     if (!st.size) return null;
-    const fd = openSync(transcriptPath, 'r');
-    try {
-      const readLen = Math.min(st.size, 65536);
-      const buffer = Buffer.alloc(readLen);
-      readSync(fd, buffer, 0, readLen, st.size - readLen);
-      const text = buffer.toString('utf8');
-      const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-      if (!lines.length) return null;
-
-      let obj: any = null;
-      for (let i = lines.length - 1; i >= 0 && !obj; i--) {
-        try {
-          const parsed = JSON.parse(lines[i]);
-          if (!parsed || typeof parsed !== 'object') continue;
-          const type = parsed.type;
-          // Skip meta/system records that don't represent the agent turn execution state
-          if (type === 'CHECKPOINT' || type === 'EPHEMERAL_MESSAGE') {
-            continue;
-          }
-          obj = parsed;
-        } catch {}
+    const cached = transcriptTailCache.get(transcriptPath);
+    let obj: any = null;
+    if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+      obj = cached.obj;
+    } else {
+      const fd = openSync(transcriptPath, 'r');
+      try {
+        const readLen = Math.min(st.size, 65536);
+        const buffer = Buffer.alloc(readLen);
+        readSync(fd, buffer, 0, readLen, st.size - readLen);
+        const text = buffer.toString('utf8');
+        const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+        for (let i = lines.length - 1; i >= 0 && !obj; i--) {
+          try {
+            const parsed = JSON.parse(lines[i]);
+            if (!parsed || typeof parsed !== 'object') continue;
+            const type = parsed.type;
+            // Skip meta/system records that don't represent the agent turn execution state
+            if (type === 'CHECKPOINT' || type === 'EPHEMERAL_MESSAGE') {
+              continue;
+            }
+            obj = parsed;
+          } catch {}
+        }
+      } finally {
+        closeSync(fd);
       }
-      if (!obj) return null;
+      transcriptTailCache.set(transcriptPath, {
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        obj,
+      });
+    }
+    if (!obj) return null;
 
-      const tp = obj.type;
-      const stCode = obj.status;
-      const tools = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
+    const tp = obj.type;
+    const stCode = obj.status;
+    const tools = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
 
-      if (tp === 'USER_INPUT') {
+    if (tp === 'USER_INPUT') {
+      return { state: 'RUNNING', reason: '智能体正在思考回复' };
+    }
+    if (tp === 'SYSTEM_MESSAGE') {
+      const text = typeof obj.content === 'string' ? obj.content : '';
+      if (text.includes('sender=') && !text.includes('sender=system')) {
         return { state: 'RUNNING', reason: '智能体正在思考回复' };
       }
-      if (tp === 'SYSTEM_MESSAGE') {
-        const text = typeof obj.content === 'string' ? obj.content : '';
-        if (text.includes('sender=') && !text.includes('sender=system')) {
-          return { state: 'RUNNING', reason: '智能体正在思考回复' };
-        }
-        return { state: 'IDLE', reason: 'Antigravity 系统就绪' };
-      }
-      if (tp === 'PLANNER_RESPONSE') {
-        if (tools.length > 0) {
-          if (tools.some((t: any) => t.name === 'ask_question')) {
-            return { state: 'WAITING_INPUT', reason: '智能体正在等待用户回答问题' };
-          }
-          const tname = String(tools[0]?.name || '工具');
-          return { state: 'RUNNING', reason: `智能体正在调用工具: ${tname}` };
-        }
-        if (stCode === 'DONE') {
-          return { state: 'IDLE', reason: 'Antigravity 会话就绪 / 空闲' };
-        }
-        if (stCode === 'ERROR' || stCode === 'FAILED') {
-          return { state: 'IDLE', reason: 'Antigravity 会话就绪（上一轮已结束）' };
-        }
-        return { state: 'RUNNING', reason: '智能体正在生成回复' };
-      }
-      if (tp === 'GENERIC') {
-        if (stCode === 'RUNNING') {
-          return { state: 'RUNNING', reason: '智能体正在执行工具' };
-        }
-        // Tool finished (status === DONE). If file was recently touched, agent is preparing the next turn.
-        const ageMs = Date.now() - st.mtimeMs;
-        if (ageMs > 15000) {
-          return { state: 'IDLE', reason: 'Antigravity 会话就绪 / 空闲' };
-        }
-        return { state: 'RUNNING', reason: '智能体正在处理工具返回结果' };
-      }
-      return { state: 'UNKNOWN', reason: `Antigravity 状态：${stCode || tp}` };
-    } finally {
-      closeSync(fd);
+      return { state: 'IDLE', reason: 'Antigravity 系统就绪' };
     }
+    if (tp === 'PLANNER_RESPONSE') {
+      if (tools.length > 0) {
+        if (tools.some((t: any) => t.name === 'ask_question')) {
+          return { state: 'WAITING_INPUT', reason: '智能体正在等待用户回答问题' };
+        }
+        const tname = String(tools[0]?.name || '工具');
+        return { state: 'RUNNING', reason: `智能体正在调用工具: ${tname}` };
+      }
+      if (stCode === 'DONE') {
+        return { state: 'IDLE', reason: 'Antigravity 会话就绪 / 空闲' };
+      }
+      if (stCode === 'ERROR' || stCode === 'FAILED') {
+        return { state: 'IDLE', reason: 'Antigravity 会话就绪（上一轮已结束）' };
+      }
+      return { state: 'RUNNING', reason: '智能体正在生成回复' };
+    }
+    if (tp === 'GENERIC') {
+      if (stCode === 'RUNNING') {
+        return { state: 'RUNNING', reason: '智能体正在执行工具' };
+      }
+      // Tool finished (status === DONE). If file was recently touched, agent is preparing the next turn.
+      const ageMs = Date.now() - st.mtimeMs;
+      if (ageMs > 15000) {
+        return { state: 'IDLE', reason: 'Antigravity 会话就绪 / 空闲' };
+      }
+      return { state: 'RUNNING', reason: '智能体正在处理工具返回结果' };
+    }
+    return { state: 'UNKNOWN', reason: `Antigravity 状态：${stCode || tp}` };
   } catch {
     return null;
   }

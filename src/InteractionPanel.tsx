@@ -8,6 +8,23 @@ import { ChatComposer, type AttachedFileItem } from './ChatComposer.js';
 import { InteractiveQuestionCard } from './QuestionCard.js';
 import styles from './Board.module.css';
 
+function generateRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    try {
+      return crypto.randomUUID();
+    } catch {}
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `req-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+}
+
 function SetupSnippet({ text }: { text: string }) {
   return (
     <div style={{ position: 'relative', margin: '4px 0' }}>
@@ -78,6 +95,7 @@ export function InteractionPanel({
   const [view, setView] = useState<InteractionView>();
   const [draft, setDraft] = useState('');
   const [error, setError] = useState('');
+  const [retrying, setRetrying] = useState(false);
   const [posting, setPosting] = useState(false);
   const [connected, setConnected] = useState(false);
   const [attachments, setAttachments] = useState<AttachedFileItem[]>([]);
@@ -142,7 +160,12 @@ export function InteractionPanel({
       const call = ++serial.current;
       try {
         const v = await request<InteractionView>(base);
-        if (!disposed && call === serial.current) accept(v);
+        if (!disposed && call === serial.current) {
+          setError((prev) =>
+            prev && prev !== t.interaction.serviceRestarted ? '' : prev,
+          );
+          accept(v);
+        }
       } catch (e) {
         if (!disposed) setError((e as Error).message);
       } finally {
@@ -332,7 +355,31 @@ export function InteractionPanel({
       </div>
       {error && (
         <p role="alert" className={styles.interactionError}>
-          {error}
+          <span>{tr(error)}</span>
+          <button
+            type="button"
+            className={styles.interactionRetryBtn}
+            disabled={retrying}
+            onClick={async () => {
+              playSound('click');
+              setRetrying(true);
+              const started = Date.now();
+              try {
+                await refreshRef.current();
+                const elapsed = Date.now() - started;
+                if (elapsed < 220) {
+                  await new Promise((r) => setTimeout(r, 220 - elapsed));
+                }
+              } finally {
+                setRetrying(false);
+              }
+            }}
+          >
+            <span className={retrying ? styles.spinIcon : ''} aria-hidden="true">
+              ↻
+            </span>
+            <span>{retrying ? t.common.retrying : t.common.retry}</span>
+          </button>
         </p>
       )}
       {view?.available &&
@@ -352,16 +399,16 @@ export function InteractionPanel({
               localPath: a.localPath!,
               url: a.url!,
             }));
-          setDraft('');
-          setAttachments([]);
-          onSend?.(textToSend);
           const sendPayload: Record<string, unknown> = {
             text: textToSend,
-            requestId: crypto.randomUUID(),
+            requestId: generateRequestId(),
           };
           if (readyAttachments.length > 0) {
             sendPayload.attachments = readyAttachments;
           }
+          setDraft('');
+          setAttachments([]);
+          onSend?.(textToSend);
           void post('send', sendPayload);
         };
         return (
