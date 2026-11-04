@@ -193,11 +193,12 @@ export function antigravityRecord(record: Record<string, any>): ParsedRecord {
 }
 
 import path from 'node:path';
-import type { NativeSession } from './discovery.js';
+import { isBroadcasterMetadata, type NativeSession } from './discovery.js';
 
 export async function antigravityStatuses(
   antigravityHome: string,
   sessions?: Map<string, NativeSession>,
+  ignoredNativeIds?: ReadonlySet<string>,
 ): Promise<Map<string, { state: Execution; reason: string }>> {
   const result = new Map<string, { state: Execution; reason: string }>();
   try {
@@ -211,6 +212,16 @@ export async function antigravityStatuses(
       }
     }
     for (const [id, summary] of summaries) {
+      if (
+        isBroadcasterMetadata({
+          nativeId: id,
+          title: summary.title,
+          cwd: summary.cwd,
+          ignoredNativeIds,
+        })
+      ) {
+        continue;
+      }
       const session = sessions?.get(id) || byNativeId.get(id);
       const transcriptPath =
         session?.files[0]?.path ||

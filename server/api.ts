@@ -22,6 +22,7 @@ import { createSession } from './session-creator.js';
 import { getAvailableModels } from './models.js';
 import { extractRequestToken, RemoteControlManager } from './remote-control.js';
 import { buildWaitingPushPayload, WebPushManager } from './web-push.js';
+import { ProgressBroadcaster } from './progress-broadcaster.js';
 const port = Number(process.env.AGENT_BOARD_PORT ?? 4317);
 const listenHost = process.env.AGENT_BOARD_HOST ?? '0.0.0.0';
 const codexHome = process.env.AGENT_BOARD_CODEX_HOME ?? path.join(os.homedir(), '.codex');
@@ -75,6 +76,9 @@ const interactions = new Interactions(codexHome, claudeHome, (id) => {
     runtimeStates.set(id, state);
     broadcast('change', {});
     checkAndDispatchPushNotifications();
+    broadcaster.notifySessionsChanged({
+      immediate: state === 'WAITING_APPROVAL' || state === 'WAITING_INPUT',
+    });
     void reconcile();
   }
 }, antigravityHome);
@@ -86,6 +90,17 @@ let statuses = new Map<
 let scanError: string | null = null;
 let scan: Promise<void> | undefined;
 let initialized = false;
+const broadcaster = new ProgressBroadcaster({
+  store,
+  discovery,
+  events,
+  codexHome,
+  claudeHome,
+  antigravityHome,
+  getViews: () => [...discovery.sessions.keys()].map(view),
+  hasActiveViewers: () => clients.size > 0,
+  onBroadcast: (state) => broadcast('progress', state),
+});
 
 interface ServerUpdateState {
   status: 'idle' | 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error';
@@ -495,13 +510,18 @@ async function reconcile() {
   }
   pendingReconcile = false;
   scan = (async () => {
+    const wasInitialized = initialized;
     const before = fingerprint();
     await discovery.scan();
     for (const id of activityBaselines.keys())
       if (!discovery.sessions.has(id)) activityBaselines.delete(id);
     await titles.refresh(discovery.sessions.values());
     statuses = await claudeStatuses(claudeHome, discovery.sessions.values());
-    agStatuses = await antigravityStatuses(antigravityHome, discovery.sessions);
+    agStatuses = await antigravityStatuses(
+      antigravityHome,
+      discovery.sessions,
+      broadcaster.ignoredIds,
+    );
     const sorted = [...discovery.sessions.values()].sort(
       (a, b) =>
         Math.max(0, ...b.files.map((f) => f.mtime)) - Math.max(0, ...a.files.map((f) => f.mtime)),
@@ -589,6 +609,9 @@ async function reconcile() {
     initialized = true;
     const after = fingerprint();
     if (after !== before) broadcast('change', {});
+    if (after !== before || !wasInitialized) {
+      broadcaster.notifySessionsChanged({ immediate: false });
+    }
     checkAndDispatchPushNotifications();
   })()
     .catch(() => {
@@ -693,7 +716,8 @@ function initRootWatchers() {
             lower.endsWith('-wal') ||
             lower.endsWith('-journal') ||
             lower.endsWith('.lock') ||
-            lower.endsWith('.tmp')
+            lower.endsWith('.tmp') ||
+            broadcaster.shouldIgnoreWatchedFile(dir, filename)
           ) {
             return;
           }
@@ -791,6 +815,7 @@ const server = createServer(async (req, res) => {
     const isPublicStaticAsset =
       req.method === 'GET' &&
       (url.pathname.startsWith('/assets/') ||
+        url.pathname === '/api/ping' ||
         url.pathname === '/icon.svg' ||
         url.pathname === '/apple-touch-icon.png' ||
         url.pathname === '/manifest.webmanifest' ||
@@ -803,9 +828,10 @@ const server = createServer(async (req, res) => {
     if (isRemoteClient) {
       const reqToken = extractRequestToken(req, port);
       if (reqToken && remoteControl.verifyToken(reqToken)) {
+        const isHttps = req.headers['x-forwarded-proto'] === 'https';
         res.setHeader(
           'Set-Cookie',
-          `agent_board_rc=${encodeURIComponent(reqToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
+          `agent_board_rc=${encodeURIComponent(reqToken)}; Path=/; SameSite=Lax; Max-Age=2592000${isHttps ? '; Secure' : ''}`,
         );
       }
     }
@@ -817,6 +843,10 @@ const server = createServer(async (req, res) => {
       'Content-Security-Policy',
       "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; media-src 'self' data: blob:; connect-src 'self'; font-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
     );
+    if (req.method === 'GET' && url.pathname === '/api/ping') {
+      res.end(JSON.stringify({ ok: true, ts: Date.now() }));
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       if (!initialized) {
         res.end(
@@ -873,19 +903,26 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/events') {
-      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, no-transform');
       res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      req.socket?.setNoDelay?.(true);
+      req.socket?.setKeepAlive?.(true, 15000);
       res.flushHeaders();
       try {
+        res.write(`:${' '.repeat(2048)}\n\n`);
         res.write('event: ready\ndata: {}\n\n');
+        res.write(`event: progress\ndata: ${JSON.stringify(broadcaster.getState())}\n\n`);
       } catch {
         res.end();
         return;
       }
       clients.add(res);
+      broadcaster.onViewerConnected();
       const heartbeat = setInterval(() => {
         try {
-          res.write(': heartbeat\n\n');
+          res.write('event: ping\ndata: {}\n\n');
         } catch {
           cleanup();
         }
@@ -898,6 +935,32 @@ const server = createServer(async (req, res) => {
       res.on('close', cleanup);
       res.on('error', cleanup);
       return;
+    }
+    if (url.pathname === '/api/broadcast') {
+      if (req.method === 'GET') {
+        const lang = url.searchParams.get('lang') ?? undefined;
+        const st = await broadcaster.updateSettings({ locale: lang });
+        res.end(JSON.stringify(st));
+        return;
+      }
+      if (req.method === 'POST') {
+        const body = await jsonBody(req);
+        const st = await broadcaster.updateSettings({
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+          channelPreference:
+            body.channelPreference === 'auto' ||
+            body.channelPreference === 'antigravity' ||
+            body.channelPreference === 'codex' ||
+            body.channelPreference === 'claude'
+              ? body.channelPreference
+              : undefined,
+          locale: typeof body.locale === 'string' ? body.locale : undefined,
+          refresh: Boolean(body.refresh),
+        });
+        res.end(JSON.stringify(st));
+        return;
+      }
+      throw new HttpError(405, '播报接口不支持此方法');
     }
     const interaction = url.pathname.match(/^\/api\/sessions\/([a-f0-9]{24})\/(interaction-capability|interaction)(?:\/(send|decision|interrupt))?$/);
     if (interaction) {
@@ -1421,6 +1484,11 @@ const server = createServer(async (req, res) => {
           res.end(JSON.stringify(remoteControl.getStatus(true)));
           return;
         }
+        if (body.action === 'restartTunnel') {
+          await remoteControl.restartTunnel();
+          res.end(JSON.stringify(remoteControl.getStatus(true)));
+          return;
+        }
         throw new HttpError(403, '远程设备不可修改远程控制设置');
       }
       if (typeof body.enabled === 'boolean') {
@@ -1436,6 +1504,8 @@ const server = createServer(async (req, res) => {
         remoteControl.rotateToken();
       } else if (body.action === 'startTunnel') {
         await remoteControl.startTunnel();
+      } else if (body.action === 'restartTunnel') {
+        await remoteControl.restartTunnel();
       } else if (body.action === 'stopTunnel') {
         remoteControl.stopTunnel();
       }
@@ -1652,6 +1722,7 @@ const server = createServer(async (req, res) => {
         ? `/apple-touch-icon.png?rc=${encodeURIComponent(validToken)}`
         : '/apple-touch-icon.png';
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.setHeader('Service-Worker-Allowed', '/');
       res.end(
         `const FALLBACK_URL = ${JSON.stringify(fallbackUrl)};
@@ -1664,33 +1735,59 @@ function buildFallbackTarget(requestUrl) {
   try {
     const reqU = new URL(requestUrl);
     const fbU = new URL(FALLBACK_URL);
+    if (fbU.origin === reqU.origin) return '';
     const session = reqU.searchParams.get('session');
     if (session) fbU.searchParams.set('session', session);
     return fbU.toString();
   } catch {
-    return FALLBACK_URL;
+    return '';
   }
 }
+function isTransientGatewayStatus(status) {
+  return status === 502 || status === 503 || status === 504 || status === 530;
+}
+function buildRecoveryResponse(target) {
+  const lanBtn = target
+    ? '<button id="lanBtn" style="padding:10px 16px;border-radius:8px;border:1px solid rgba(255,255,255,0.18);background:transparent;color:#cbd5d1;font-size:14px;cursor:pointer">切换到局域网直连</button>'
+    : '';
+  const lanScript = target
+    ? 'var lb=document.getElementById("lanBtn");if(lb)lb.onclick=function(){location.replace(' + JSON.stringify(target) + ');};'
+    : '';
+  const html =
+    '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Board 连接恢复中</title></head>' +
+    '<body style="background:#0d1210;color:#e6ebe8;font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box">' +
+    '<div style="max-width:380px;width:100%;background:#151c19;border:1px solid rgba(255,255,255,0.1);border-radius:14px;padding:24px;text-align:center">' +
+    '<div style="font-size:17px;font-weight:600;margin-bottom:8px">连接暂时中断，正在等待恢复...</div>' +
+    '<div style="font-size:13px;color:#9aa7a1;line-height:1.6;margin-bottom:18px">公网隧道可能正在自动重连，网络恢复后页面会自动刷新。若电脑端重启隧道后更换了新地址，请重新扫码连接。</div>' +
+    '<div style="display:flex;flex-direction:column;gap:10px">' +
+    '<button onclick="location.reload()" style="padding:10px 16px;border-radius:8px;border:none;background:#2ea043;color:#fff;font-size:14px;font-weight:600;cursor:pointer">↻ 立即重试连接</button>' +
+    lanBtn +
+    '</div></div>' +
+    '<script>' +
+    lanScript +
+    'setInterval(function(){fetch("/api/ping",{cache:"no-store"}).then(function(r){if(r.ok)location.reload();}).catch(function(){});},2500);' +
+    '</script></body></html>';
+  return new Response(html, {
+    status: 200,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
 self.addEventListener('fetch', (event) => {
-  if (event.request.mode === 'navigate' && FALLBACK_URL) {
+  if (event.request.mode === 'navigate') {
     const target = buildFallbackTarget(event.request.url);
     event.respondWith(
-      fetch(event.request)
-        .then((res) => {
-          if (res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504) {
-            return new Response(
-              '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="background:#0d1210;color:#e6ebe8;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><script>location.replace(' + JSON.stringify(target) + ');</script>正在连接 Agent Board...</body></html>',
-              { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
-            );
-          }
-          return res;
-        })
-        .catch(() =>
-          new Response(
-            '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="background:#0d1210;color:#e6ebe8;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><script>location.replace(' + JSON.stringify(target) + ');</script>正在连接 Agent Board...</body></html>',
-            { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
-          )
-        )
+      (async () => {
+        try {
+          const first = await fetch(event.request);
+          if (!isTransientGatewayStatus(first.status)) return first;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 600));
+        try {
+          const second = await fetch(event.request);
+          if (!isTransientGatewayStatus(second.status)) return second;
+        } catch {}
+        return buildRecoveryResponse(target);
+      })()
     );
   }
 });
@@ -1858,6 +1955,10 @@ self.addEventListener('notificationclick', (event) => {
     );
   }
 });
+// Keep-alive timeout must exceed cloudflared / SSH reverse-proxy idle reuse (~60s)
+// to prevent 502 Bad Gateway race conditions when reusing pooled connections.
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 server.listen(port, listenHost, () => {
   console.log(`Agent Board: http://127.0.0.1:${port}`);
   void getAvailableModels().catch(() => {});
@@ -1872,6 +1973,7 @@ async function shutdown() {
     } catch {}
   }
   for (const client of clients) client.end();
+  broadcaster.close();
   remoteControl.stopTunnel();
   server.close();
   await interactions.close();

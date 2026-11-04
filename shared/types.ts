@@ -59,3 +59,31 @@ export interface SessionList {
   initializing?: boolean;
   sources: { provider: Provider; available: boolean; message?: string }[];
 }
+export type BroadcastChannelChoice = 'auto' | Provider;
+export interface BroadcastItem {
+  sessionId: string;
+  provider: Provider;
+  sessionTitle: string;
+  projectName?: string;
+  execution: Execution;
+  summary: string;
+  updatedAt: number;
+}
+export interface BroadcastChannelStatus {
+  provider: Provider;
+  available: boolean;
+  model: string | null;
+}
+export interface BroadcastState {
+  enabled: boolean;
+  channelPreference: BroadcastChannelChoice;
+  activeChannel: Provider | null;
+  activeModel: string | null;
+  generating: boolean;
+  mode: 'active' | 'recent_completed' | 'idle';
+  headline: string;
+  items: BroadcastItem[];
+  updatedAt: number;
+  availableChannels: BroadcastChannelStatus[];
+  error?: string | null;
+}

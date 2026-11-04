@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { request, withRemoteAuthUrl } from './api.js';
+import { request, subscribeServerEvents } from './api.js';
 import { copyToClipboard } from './clipboard.js';
 import { QrCode } from './QrCode.js';
 import { useI18n } from './i18n/index.js';
@@ -18,6 +18,7 @@ export interface TunnelState {
   url: string | null;
   provider: 'cloudflared' | 'localhost.run' | null;
   error: string | null;
+  reconnecting?: boolean;
 }
 
 export interface RemoteControlStatus {
@@ -77,13 +78,13 @@ export function RemoteControlModal({
   useEffect(() => {
     if (!isOpen) return;
     void loadStatus();
-    const stream = new EventSource(withRemoteAuthUrl('/api/events'));
-    stream.addEventListener('remote_control', () => {
-      void loadStatus();
+    return subscribeServerEvents({
+      events: {
+        remote_control: () => {
+          void loadStatus();
+        },
+      },
     });
-    return () => {
-      stream.close();
-    };
   }, [isOpen]);
 
   useEffect(() => {
@@ -202,6 +203,20 @@ export function RemoteControlModal({
     try {
       const updated = await request<RemoteControlStatus>('/api/remote-control', {
         action: 'startTunnel',
+      });
+      setStatus(updated);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestartTunnel = async () => {
+    if (!status || busy) return;
+    setBusy(true);
+    playSound('click');
+    try {
+      const updated = await request<RemoteControlStatus>('/api/remote-control', {
+        action: 'restartTunnel',
       });
       setStatus(updated);
     } finally {
@@ -349,7 +364,24 @@ export function RemoteControlModal({
                   {status?.tunnel.status === 'starting' ? (
                     <>
                       <span className={styles.attachmentSpinner} />
-                      <p>{t.remoteControl.tunnelStarting}</p>
+                      <p>
+                        {status.tunnel.reconnecting
+                          ? t.remoteControl.tunnelReconnecting
+                          : t.remoteControl.tunnelStarting}
+                      </p>
+                      {status.tunnel.error && (
+                        <p className={styles.remoteModeHint}>{status.tunnel.error}</p>
+                      )}
+                      {!status.isRemoteClient && (
+                        <button
+                          type="button"
+                          className={styles.newSessionCancelBtn}
+                          disabled={busy}
+                          onClick={() => void handleStopTunnel()}
+                        >
+                          {t.remoteControl.tunnelStopBtn}
+                        </button>
+                      )}
                     </>
                   ) : (
                     <>
@@ -409,16 +441,26 @@ export function RemoteControlModal({
                 <span className={styles.remoteTunnelRunningBadge}>
                   ● {t.remoteControl.tunnelRunningBadge(status.tunnel.provider || 'HTTPS')}
                 </span>
-                {!status.isRemoteClient && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <button
                     type="button"
                     className={styles.newSessionCancelBtn}
                     disabled={busy}
-                    onClick={() => void handleStopTunnel()}
+                    onClick={() => void handleRestartTunnel()}
                   >
-                    {t.remoteControl.tunnelStopBtn}
+                    {t.remoteControl.tunnelRestartBtn}
                   </button>
-                )}
+                  {!status.isRemoteClient && (
+                    <button
+                      type="button"
+                      className={styles.newSessionCancelBtn}
+                      disabled={busy}
+                      onClick={() => void handleStopTunnel()}
+                    >
+                      {t.remoteControl.tunnelStopBtn}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 

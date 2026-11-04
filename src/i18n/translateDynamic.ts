@@ -273,6 +273,26 @@ const EXACT_MAP: Record<string, { 'zh-TW': string; 'en-US': string; 'ja-JP': str
     'en-US': 'Request timed out. Please try again.',
     'ja-JP': 'リクエストがタイムアウトしました。再試行してください。',
   },
+  '公网隧道响应超时，请点击重试连接': {
+    'zh-TW': '公網隧道回應逾時，請點擊重試連線',
+    'en-US': 'Public tunnel timed out. Click Retry to reconnect.',
+    'ja-JP': '公開トンネルがタイムアウトしました。「再試行」をクリックしてください。',
+  },
+  '公网隧道连接波动或暂时中断，请点击重试连接': {
+    'zh-TW': '公網隧道連線波動或暫時中斷，請點擊重試連線',
+    'en-US': 'Public tunnel connection fluctuated or was interrupted. Click Retry to reconnect.',
+    'ja-JP': '公開トンネルの接続が不安定か一時中断しました。「再試行」をクリックしてください。',
+  },
+  '当前公网隧道地址已失效（服务端隧道已断开或已更换地址），请在电脑端检查隧道或重新扫码连接': {
+    'zh-TW': '目前公網隧道位址已失效（伺服端隧道已中斷或已更換位址），請在電腦端檢查隧道或重新掃碼連線',
+    'en-US': 'This public tunnel URL has expired (tunnel stopped or rotated on host). Check the tunnel on your computer or re-scan the QR code.',
+    'ja-JP': '現在の公開トンネルURLは無効になりました（PC側で切断またはURL更新済み）。PC側を確認するかQRコードを再スキャンしてください。',
+  },
+  '公网隧道返回了异常响应，请点击重试连接或重新扫码': {
+    'zh-TW': '公網隧道返回了異常回應，請點擊重試連線或重新掃碼',
+    'en-US': 'Public tunnel returned an unexpected response. Click Retry or re-scan the QR code.',
+    'ja-JP': '公開トンネルから予期しない応答が返されました。「再試行」するかQRコードを再スキャンしてください。',
+  },
 };
 
 const ZH_CN_REWRITE_MAP: Record<string, string> = {
@@ -355,6 +375,15 @@ export function translateDynamicText(text: string | undefined, locale: Supported
     if (locale === 'zh-TW') return `執行提示: ${inner}。在此輸入即可繼續此會話。`;
     if (locale === 'en-US') return `Execution notice: ${inner}. Type here to continue this session.`;
     if (locale === 'ja-JP') return `実行通知: ${inner}。ここに入力してこのセッションを続行できます。`;
+  }
+
+  // Pattern: 公网隧道网关暂时不可用 (502)，请点击重试连接
+  const gwMatch = text.match(/^公网隧道网关暂时不可用 \((\d+)\)，请点击重试连接$/);
+  if (gwMatch) {
+    const code = gwMatch[1];
+    if (locale === 'zh-TW') return `公網隧道閘道暫時不可用 (${code})，請點擊重試連線`;
+    if (locale === 'en-US') return `Public tunnel gateway temporarily unavailable (${code}). Click Retry to reconnect.`;
+    if (locale === 'ja-JP') return `公開トンネルゲートウェイが一時利用不可 (${code})。「再試行」をクリックしてください。`;
   }
 
   return text;

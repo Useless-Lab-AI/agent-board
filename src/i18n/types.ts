@@ -292,6 +292,8 @@ export interface Translations {
     tunnelHint: string;
     tunnelStartBtn: string;
     tunnelStarting: string;
+    tunnelReconnecting: string;
+    tunnelRestartBtn: string;
     tunnelStopBtn: string;
     tunnelRunningBadge: (provider: string) => string;
     tunnelStoppedBadge: string;
@@ -327,6 +329,25 @@ export interface Translations {
     downloadManualBtn: string;
     releaseNotesBtn: string;
     dismissBtn: string;
+  };
+  broadcast: {
+    ariaLabel: string;
+    liveTag: string;
+    waitingTag: string;
+    recentTag: string;
+    pausedTag: string;
+    localFallbackLabel: string;
+    standbyText: string;
+    pausedText: string;
+    generatingHint: string;
+    channelMenuTitle: string;
+    channelAuto: string;
+    channelAutoDesc: string;
+    channelUnavailable: string;
+    refreshNow: string;
+    pauseBtn: string;
+    resumeBtn: string;
+    jumpToSession: (title: string) => string;
   };
 }
 

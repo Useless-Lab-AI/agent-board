@@ -8,7 +8,7 @@ import type {
   Execution,
   SessionView,
 } from '../shared/types.js';
-import { readPage, request } from './api.js';
+import { isTunnelHost, readPage, request } from './api.js';
 import { InteractionPanel } from './InteractionPanel.js';
 import { ToolEventView } from './ToolEventView.js';
 import { MarkdownCodeBlock } from './MarkdownCodeBlock.js';
@@ -532,11 +532,15 @@ export function SessionCard({
   // When generating or running, periodically poll reload so tool calls and incoming events appear live
   useEffect(() => {
     if (!isGenerating && session.execution !== 'RUNNING') return;
+    if (error) return;
+    const tunnel = isTunnelHost();
+    const pollMs = expanded ? (tunnel ? 2500 : 1200) : tunnel ? 5000 : 3000;
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void reload();
-    }, 1000);
+    }, pollMs);
     return () => clearInterval(interval);
-  }, [isGenerating, session.execution]);
+  }, [isGenerating, session.execution, expanded, error]);
 
   // Clean up any unmatched follow-up optimistic events only after generation is genuinely finished
   // and native user records have been loaded. Never wipe out initial prompt before native records arrive.

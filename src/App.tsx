@@ -1,8 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Provider, SessionList, SessionView } from '../shared/types.js';
-import { getRemoteToken, request, saveLanOrigin, withRemoteAuthUrl } from './api.js';
+import type {
+  BroadcastChannelChoice,
+  BroadcastState,
+  Provider,
+  SessionList,
+  SessionView,
+} from '../shared/types.js';
+import {
+  forceReconnectEventStream,
+  getRemoteToken,
+  request,
+  saveLanOrigin,
+  subscribeServerEvents,
+  withRemoteAuthUrl,
+} from './api.js';
 import { SessionCard } from './SessionCard.js';
 import { AgentLogo } from './AgentLogo.js';
+import { LiveBroadcastBar } from './LiveBroadcastBar.js';
 import { NewSessionModal } from './NewSessionModal.js';
 import { RemoteControlModal } from './RemoteControlModal.js';
 import { PwaInstallModal } from './PwaInstallModal.js';
@@ -60,6 +74,7 @@ function BoardApp() {
   const openedAt = useRef(Date.now());
   const firstLoad = useRef(true);
   const [hasPendingReorder, setHasPendingReorder] = useState(false);
+  const [broadcastState, setBroadcastState] = useState<BroadcastState | null>(null);
   const [soundOn, setSoundOn] = useState(() => isSoundEnabled());
   const [pushOn, setPushOn] = useState(() => isPushEnabled());
   const prevWaiting = useRef(new Set<string>());
@@ -408,12 +423,26 @@ function BoardApp() {
 
   useEffect(() => {
     void syncPushSubscriptionIfEnabled(locale);
+    let cancelled = false;
+    void request<BroadcastState>(`/api/broadcast?lang=${encodeURIComponent(locale)}`)
+      .then((st) => {
+        if (!cancelled && st && typeof st.enabled === 'boolean') {
+          setBroadcastState(st);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [locale]);
 
   const refresh = useCallback(
     async ({ manual = false, fromRetry = false }: { manual?: boolean; fromRetry?: boolean } = {}) => {
       if (!manual && inFlightManualCount.current > 0) return;
       const hadError = Boolean(errorRef.current) || fromRetry;
+      if (fromRetry || (manual && !connectedRef.current)) {
+        forceReconnectEventStream();
+      }
       const startedAt = Date.now();
       if (manual) {
         inFlightManualCount.current += 1;
@@ -648,6 +677,7 @@ function BoardApp() {
   useEffect(() => {
     if (!error) return;
     const retryPoll = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (inFlightManualCount.current === 0) {
         void refreshRef.current({ manual: false });
       }
@@ -656,58 +686,66 @@ function BoardApp() {
   }, [error]);
 
   useEffect(() => {
-    let stream: EventSource | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
 
-    const connect = () => {
-      if (disposed) return;
-      if (stream && stream.readyState !== EventSource.CLOSED) {
-        return;
-      }
-      if (stream) {
-        try {
-          stream.close();
-        } catch {}
-      }
-      stream = new EventSource(withRemoteAuthUrl('/api/events'));
-      stream.onopen = () => {
+    const unsubscribe = subscribeServerEvents({
+      onOpen: () => {
         if (disposed) return;
         setConnected(true);
         void refreshRef.current({ manual: false });
-      };
-      stream.onerror = () => {
+      },
+      onError: () => {
         if (disposed) return;
         setConnected(false);
-      };
-      stream.addEventListener('change', () => {
-        if (disposed) return;
-        if (!timer)
-          timer = setTimeout(() => {
-            timer = undefined;
-            void refreshRef.current({ manual: false });
-          }, 80);
-      });
-    };
+      },
+      events: {
+        change: () => {
+          if (disposed) return;
+          if (!timer)
+            timer = setTimeout(() => {
+              timer = undefined;
+              void refreshRef.current({ manual: false });
+            }, 80);
+        },
+        progress: (ev) => {
+          if (disposed) return;
+          try {
+            const parsed = JSON.parse(ev.data) as BroadcastState;
+            if (parsed && typeof parsed.enabled === 'boolean') {
+              setBroadcastState(parsed);
+            }
+          } catch {}
+        },
+      },
+    });
 
     reconnectStreamRef.current = () => {
-      if (!stream || stream.readyState === EventSource.CLOSED) {
-        connect();
+      if (!connectedRef.current) {
+        forceReconnectEventStream();
       }
     };
 
     const handleOnline = () => {
-      connect();
+      forceReconnectEventStream();
       void refreshRef.current({ manual: true });
     };
 
-    connect();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && (errorRef.current || !connectedRef.current)) {
+        forceReconnectEventStream();
+        void refreshRef.current({ manual: false });
+      }
+    };
+
     window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
       disposed = true;
       window.removeEventListener('online', handleOnline);
-      if (stream) stream.close();
+      document.removeEventListener('visibilitychange', handleVisibility);
+      unsubscribe();
       if (timer) clearTimeout(timer);
     };
   }, []);
@@ -718,6 +756,52 @@ function BoardApp() {
       localStorage.setItem('agent_board_pwa_dismissed_v2', '1');
     } catch {}
   };
+
+  const handleSelectBroadcastSession = useCallback(
+    (targetId: string) => {
+      if (!targetId) return;
+      autoExpandRef.current = targetId;
+      setAutoExpandId((prev) => (prev === targetId ? null : targetId));
+      queueMicrotask(() => setAutoExpandId(targetId));
+      try {
+        const u = new URL(window.location.href);
+        u.searchParams.set('session', targetId);
+        window.history.replaceState({ agentBoardSession: targetId }, '', u.toString());
+      } catch {}
+      if (archive) {
+        setArchive(false);
+        pagesRef.current = 1;
+        setPages(1);
+        setNextCursor(null);
+        setSessions([]);
+        setLoading(true);
+        return;
+      }
+      if (!sessions.some((s) => s.id === targetId)) {
+        void refresh({ manual: true });
+      }
+    },
+    [archive, sessions, refresh],
+  );
+
+  const handleUpdateBroadcastSettings = useCallback(
+    async (patch: {
+      enabled?: boolean;
+      channelPreference?: BroadcastChannelChoice;
+      refresh?: boolean;
+    }) => {
+      try {
+        const next = await request<BroadcastState>('/api/broadcast', {
+          ...patch,
+          locale,
+        });
+        if (next && typeof next.enabled === 'boolean') {
+          setBroadcastState(next);
+        }
+      } catch {}
+    },
+    [locale],
+  );
 
   const handleTriggerNativeInstall = async (): Promise<boolean> => {
     if (deferredPwaPrompt && typeof deferredPwaPrompt.prompt === 'function') {
@@ -746,7 +830,7 @@ function BoardApp() {
       }>('/api/remote-control', {
         action: 'startTunnel',
       });
-      const deadline = Date.now() + 14000;
+      const deadline = Date.now() + 22000;
       while (res.tunnel.status === 'starting' && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 700));
         res = await request('/api/remote-control');
@@ -1165,20 +1249,17 @@ function BoardApp() {
           {hasPendingReorder && !refreshing && <span className={styles.pendingDot} />}
         </button>
       </section>
-      {hasPendingReorder && (
-        <button
-          type="button"
-          className={styles.reorderNotice}
-          disabled={refreshing}
-          onClick={() => {
-            playSound('click');
-            void refresh({ manual: true });
-          }}
-        >
-          <span className={styles.pendingDot} />
-          {t.toolbar.reorderNotice}
-        </button>
-      )}
+      <LiveBroadcastBar
+        state={broadcastState}
+        hasPendingReorder={hasPendingReorder}
+        refreshing={refreshing}
+        onReorderClick={() => {
+          playSound('click');
+          void refresh({ manual: true });
+        }}
+        onSelectSession={handleSelectBroadcastSession}
+        onUpdateSettings={handleUpdateBroadcastSettings}
+      />
       <div className={styles.boardHeading}>
         <h2>{archive ? t.board.headingArchived : t.board.headingActive}</h2>
         <div className={styles.boardHeadingRight}>

@@ -393,6 +393,102 @@ function isValidModelEnum(val: unknown): val is string {
   );
 }
 
+export interface AntigravityFastModel {
+  label: string;
+  modelId: string;
+  planModel: string;
+}
+
+function parseSemanticVersion(text: string): number {
+  const m = text.match(/(\d+(?:\.\d+)?)/);
+  if (!m) return 0;
+  const num = Number.parseFloat(m[1]);
+  return Number.isFinite(num) ? num : 0;
+}
+
+export async function pickAntigravityFastModel(
+  creds: AntigravityCredentials,
+): Promise<AntigravityFastModel | null> {
+  const statusRes = await callLanguageServerRpc(creds, 'GetUserStatus');
+  const configs: any[] = Array.isArray(statusRes?.userStatus?.cascadeModelConfigData?.clientModelConfigs)
+    ? statusRes.userStatus.cascadeModelConfigData.clientModelConfigs
+    : [];
+  if (configs.length === 0) return null;
+
+  const candidates: Array<
+    AntigravityFastModel & { familyTier: number; version: number; effortRank: number }
+  > = [];
+
+  for (const c of configs) {
+    const planModel = c?.modelOrAlias?.model;
+    if (!isValidModelEnum(planModel)) continue;
+    const rem = c?.quotaInfo?.remainingFraction;
+    if (typeof rem === 'number' && rem <= 0.005) continue;
+
+    const label = typeof c?.label === 'string' ? c.label.trim() : '';
+    const modelId = typeof c?.modelId === 'string' ? c.modelId.trim() : '';
+    const tagTitle = typeof c?.tagTitle === 'string' ? c.tagTitle.trim().toLowerCase() : '';
+    const combined = `${label} ${modelId}`.toLowerCase();
+    if (!label && !modelId) continue;
+
+    // Family priority:
+    // 1. Gemini Flash / Flash-Lite (top preference, version-sorted dynamically)
+    // 2. Other Fast-tagged or Haiku / Mini / Lite models
+    // 3. Sonnet / Argon / remaining models
+    let familyTier = 4;
+    if (combined.includes('gemini') && (combined.includes('flash') || combined.includes('lite'))) {
+      familyTier = 1;
+    } else if (
+      tagTitle === 'fast' ||
+      combined.includes('flash') ||
+      combined.includes('haiku') ||
+      combined.includes('lite') ||
+      combined.includes('mini')
+    ) {
+      familyTier = 2;
+    } else if (combined.includes('sonnet') || combined.includes('gemini')) {
+      familyTier = 3;
+    }
+
+    // Effort rank: lowest reasoning effort wins
+    let effortRank = 2;
+    if (/\b(minimal|none|lite)\b/i.test(combined)) {
+      effortRank = 0;
+    } else if (/\(low\)|-low\b/i.test(combined)) {
+      effortRank = 1;
+    } else if (/\(medium\)|-medium\b/i.test(combined)) {
+      effortRank = 3;
+    } else if (/\(high\)|-high\b/i.test(combined)) {
+      effortRank = 4;
+    }
+
+    const version = parseSemanticVersion(label || modelId);
+    candidates.push({
+      label: label || modelId,
+      modelId: modelId || label,
+      planModel,
+      familyTier,
+      version,
+      effortRank,
+    });
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort(
+    (a, b) =>
+      a.familyTier - b.familyTier ||
+      b.version - a.version ||
+      a.effortRank - b.effortRank,
+  );
+
+  const winner = candidates[0];
+  return {
+    label: winner.label,
+    modelId: winner.modelId,
+    planModel: winner.planModel,
+  };
+}
+
 export async function resolveCascadeConfigForMessage(
   creds: AntigravityCredentials,
   cascadeId: string,
@@ -521,6 +617,7 @@ export async function sendAntigravityUserMessage(
   creds: AntigravityCredentials,
   cascadeId: string,
   text: string,
+  options?: { planModelOverride?: string },
 ): Promise<{ ok: boolean; error?: string; statusCode?: number }> {
   const [host, portStr] = creds.address.split(':');
   const port = Number(portStr);
@@ -532,6 +629,11 @@ export async function sendAntigravityUserMessage(
     creds,
     cascadeId,
   );
+  if (options?.planModelOverride && isValidModelEnum(options.planModelOverride)) {
+    const pc = (cascadeConfig.plannerConfig ?? {}) as Record<string, unknown>;
+    pc.planModel = options.planModelOverride;
+    cascadeConfig.plannerConfig = pc;
+  }
 
   const body = JSON.stringify({
     metadata: {

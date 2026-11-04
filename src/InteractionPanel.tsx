@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { InteractionView } from '../shared/interaction.js';
-import { request, withRemoteAuthUrl } from './api.js';
+import { isTunnelHost, request, subscribeServerEvents } from './api.js';
 import { useI18n } from './i18n/index.js';
 import { playSound } from './sound.js';
 import { CopyButton } from './CopyButton.js';
@@ -173,25 +173,38 @@ export function InteractionPanel({
       }
     }
     refreshRef.current = refresh;
-    const stream = new EventSource(withRemoteAuthUrl('/api/events'));
-    stream.onopen = () => {
-      setConnected(true);
-      void refresh();
-    };
-    stream.onerror = () => setConnected(false);
-    stream.addEventListener('interaction', (event) => {
-      if (JSON.parse((event as MessageEvent).data).id === id && !timer)
-        timer = setTimeout(() => {
-          timer = undefined;
-          void refresh();
-        }, 100);
+    const unsubscribe = subscribeServerEvents({
+      onOpen: () => {
+        if (disposed) return;
+        setConnected(true);
+        void refresh();
+      },
+      onError: () => {
+        if (!disposed) setConnected(false);
+      },
+      events: {
+        interaction: (event) => {
+          try {
+            if (JSON.parse(event.data).id === id && !timer) {
+              timer = setTimeout(() => {
+                timer = undefined;
+                void refresh();
+              }, 100);
+            }
+          } catch {}
+        },
+      },
     });
     void refresh();
-    const poll = setInterval(() => void refresh(), 2000);
+    const pollInterval = isTunnelHost() ? 4000 : 3000;
+    const poll = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void refresh();
+    }, pollInterval);
     return () => {
       disposed = true;
       serial.current++;
-      stream.close();
+      unsubscribe();
       clearInterval(poll);
       if (timer) clearTimeout(timer);
     };

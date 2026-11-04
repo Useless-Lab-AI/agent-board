@@ -27,9 +27,32 @@ export interface Source {
   provider: Provider;
   root: string;
 }
+export const BROADCASTER_SESSION_TITLE = '📡 Agent Board 实况播报';
+export const BROADCASTER_PROMPT_PREFIX = '[AGENT_BOARD_INTERNAL_BROADCASTER_SESSION]';
+
+export function isBroadcasterMetadata(opts: {
+  nativeId?: string;
+  title?: string;
+  cwd?: string;
+  firstPrompt?: string;
+  ignoredNativeIds?: ReadonlySet<string>;
+}): boolean {
+  if (opts.nativeId && opts.ignoredNativeIds?.has(opts.nativeId)) return true;
+  if (opts.title && opts.title.trim() === BROADCASTER_SESSION_TITLE) return true;
+  if (opts.cwd) {
+    const norm = opts.cwd.replace(/\//g, '\\').toLowerCase().replace(/\\+$/, '');
+    if (norm.endsWith('\\broadcaster-sandbox')) return true;
+  }
+  if (opts.firstPrompt && opts.firstPrompt.trimStart().startsWith(BROADCASTER_PROMPT_PREFIX)) {
+    return true;
+  }
+  return false;
+}
+
 export class Discovery {
   private files = new Map<string, SourceFile>();
   private archivedCache?: { mtime: number; at: number; records: SourceFile[]; errors: number };
+  ignoredNativeIds = new Set<string>();
   sessions = new Map<string, NativeSession>();
   sources: { provider: Provider; available: boolean; message?: string }[] = [];
   constructor(
@@ -157,6 +180,14 @@ export class Discovery {
       if (!meta) {
         return undefined;
       }
+      const resolvedNativeId = String(meta.id ?? meta.session_id ?? meta.sessionId ?? '');
+      const internalBroadcaster = isBroadcasterMetadata({
+        nativeId: resolvedNativeId,
+        title: typeof meta.title === 'string' ? meta.title : undefined,
+        cwd: typeof meta.cwd === 'string' ? meta.cwd : undefined,
+        firstPrompt: typeof meta.title === 'string' ? meta.title : undefined,
+        ignoredNativeIds: this.ignoredNativeIds,
+      });
       // Keep identity metadata only, not the first Claude message body.
       meta = {
         id: meta.id,
@@ -166,6 +197,7 @@ export class Discovery {
         timestamp: meta.timestamp,
         title: typeof meta.title === 'string' ? meta.title.slice(0, 240) : undefined,
         branched: !!meta.history_base,
+        ...(internalBroadcaster ? { broadcasterInternal: true } : {}),
       };
       const firstLine = head.subarray(0, Math.max(0, head.indexOf(10)));
       let generation = hash(`${info.dev}:${info.ino}:${info.birthtimeMs}:${hash(firstLine)}`);
@@ -287,6 +319,9 @@ export class Discovery {
             errors++;
             return;
           }
+          if (record.head.broadcasterInternal) {
+            return;
+          }
           sourceRecords.push(record);
           registerRecord(record);
         } catch {
@@ -302,6 +337,17 @@ export class Discovery {
             : record.head.sessionId;
         if (typeof nativeId !== 'string' || !nativeId || nativeId.length > 256) {
           errors++;
+          return;
+        }
+        if (
+          record.head.broadcasterInternal ||
+          isBroadcasterMetadata({
+            nativeId,
+            title: typeof record.head.title === 'string' ? record.head.title : undefined,
+            cwd: typeof record.head.cwd === 'string' ? record.head.cwd : undefined,
+            ignoredNativeIds: this.ignoredNativeIds,
+          })
+        ) {
           return;
         }
         const id = hash(source.provider + ':' + nativeId);
@@ -372,6 +418,7 @@ export class Discovery {
       }
     }
     for (const [id, previous] of this.sessions) {
+      if (this.ignoredNativeIds.has(previous.nativeId)) continue;
       if (!found.has(id)) {
         if (previous.createdAt && Date.now() - previous.createdAt < 30000) {
           found.set(id, previous);
