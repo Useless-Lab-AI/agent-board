@@ -1,25 +1,110 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, utimesSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { AntigravityClient } from '../dist/server/antigravity-client.js';
 import {
   getAntigravitySummaries,
   getAntigravityPendingAskQuestion,
+  getAntigravityExecution,
 } from '../dist/server/antigravity-meta.js';
 import {
   resolveAntigravityCredentials,
+  invalidateAntigravityCredentialsCache,
   resolveCascadeConfigForMessage,
+  resolveAntigravityNewSessionModel,
 } from '../dist/server/antigravity-ls.js';
 
 const antigravityHome = path.join(os.homedir(), '.gemini', 'antigravity');
 
-console.log('Testing Antigravity LS credentials discovery...');
-const creds = await resolveAntigravityCredentials();
-console.log('Credentials discovered:', creds);
+// Regression guard 1: Isolated synthetic daemon/hub_<port>.json discovery (no CLI --csrf_token, no env vars)
+console.log('Testing synthetic Antigravity 2.39+ daemon/*.json credential discovery...');
+const savedLsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+const savedCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+const savedAgHomeEnv = process.env.AGENT_BOARD_ANTIGRAVITY_HOME;
+delete process.env.ANTIGRAVITY_LS_ADDRESS;
+delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+
+const syntheticHome = mkdtempSync(path.join(os.tmpdir(), 'agent-board-ag-daemon-test-'));
+let receivedBothCsrfHeaders = false;
+const mockLs = http.createServer((req, res) => {
+  if (req.url === '/exa.language_server_pb.LanguageServerService/GetUserStatus') {
+    const codeiumHdr = req.headers['x-codeium-csrf-token'];
+    const agHdr = req.headers['x-antigravity-csrf-token'];
+    if (codeiumHdr === 'synthetic-csrf-token-2390' && agHdr === 'synthetic-csrf-token-2390') {
+      receivedBothCsrfHeaders = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ userStatus: { name: 'synthetic' } }));
+      return;
+    }
+  }
+  res.writeHead(403);
+  res.end();
+});
+await new Promise((resolve) => mockLs.listen(0, '127.0.0.1', resolve));
+const mockPort = mockLs.address().port;
+try {
+  process.env.AGENT_BOARD_ANTIGRAVITY_HOME = syntheticHome;
+  invalidateAntigravityCredentialsCache();
+  const daemonDir = path.join(syntheticHome, 'daemon');
+  mkdirSync(daemonDir, { recursive: true });
+  // Stale daemon entry with non-existent PID
+  writeFileSync(
+    path.join(daemonDir, 'hub_19999.json'),
+    JSON.stringify({
+      pid: 99999991,
+      httpsPort: 19998,
+      httpPort: 19999,
+      lsVersion: '2.38.0',
+      csrfToken: 'stale-token',
+    }),
+    'utf8',
+  );
+  // Active daemon entry matching current alive PID
+  writeFileSync(
+    path.join(daemonDir, `hub_${mockPort}.json`),
+    JSON.stringify({
+      pid: process.pid,
+      httpsPort: mockPort - 1,
+      httpPort: mockPort,
+      lsVersion: '2.39.0',
+      csrfToken: 'synthetic-csrf-token-2390',
+    }),
+    'utf8',
+  );
+  const t0 = Date.now();
+  const syntheticCreds = await resolveAntigravityCredentials(undefined, syntheticHome);
+  const elapsedMs = Date.now() - t0;
+  assert.ok(syntheticCreds, 'Must discover credentials from daemon/hub_<port>.json without env vars');
+  assert.equal(syntheticCreds.address, `localhost:${mockPort}`);
+  assert.equal(syntheticCreds.csrfToken, 'synthetic-csrf-token-2390');
+  assert.equal(receivedBothCsrfHeaders, true, 'Must send both Codeium and Antigravity CSRF headers');
+  assert.ok(elapsedMs < 1500, `Daemon file discovery should be fast, took ${elapsedMs}ms`);
+} finally {
+  await new Promise((resolve) => mockLs.close(resolve));
+  if (savedAgHomeEnv === undefined) delete process.env.AGENT_BOARD_ANTIGRAVITY_HOME;
+  else process.env.AGENT_BOARD_ANTIGRAVITY_HOME = savedAgHomeEnv;
+  invalidateAntigravityCredentialsCache();
+  rmSync(syntheticHome, { recursive: true, force: true });
+}
+
+// Regression guard 2: Live Antigravity LS credentials discovery WITHOUT inherited ANTIGRAVITY_* env vars
+console.log('Testing live Antigravity LS credentials discovery without env vars...');
+const creds = await resolveAntigravityCredentials(undefined, antigravityHome);
+if (savedLsAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = savedLsAddr;
+if (savedCsrf !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = savedCsrf;
+console.log('Credentials discovered:', creds ? { address: creds.address, tokenLen: creds.csrfToken.length } : null);
 assert.ok(creds, 'Credentials must be discovered when Antigravity language_server is running');
 assert.ok(creds.address.startsWith('localhost:'));
 assert.ok(creds.csrfToken.length > 10);
+
+console.log('Testing resolveAntigravityNewSessionModel against live LS...');
+const resolvedCarbon = await resolveAntigravityNewSessionModel(creds, 'Gemini 4 Carbon');
+const resolvedOpus = await resolveAntigravityNewSessionModel(creds, 'Claude Opus 5.5');
+console.log('Resolved models:', { resolvedCarbon, resolvedOpus });
+assert.ok(resolvedCarbon && resolvedCarbon !== 'flash', 'Gemini 4 Carbon must not downgrade to flash');
+assert.ok(resolvedOpus && resolvedOpus !== 'flash', 'Claude Opus 5.5 must resolve to valid model/tier');
 
 console.log('Testing resolveCascadeConfigForMessage (existing + fallback)...');
 const existingCfg = await resolveCascadeConfigForMessage(
@@ -166,6 +251,60 @@ try {
 
     const state2 = await client.refresh();
     assert.equal(state2.pending.length, 0);
+
+    // Regression guard 3: SessionStart hook SYSTEM_MESSAGE should remain RUNNING while turn is active
+    const hookTranscript = path.join(logsDir, 'hook_transcript.jsonl');
+    writeFileSync(
+      hookTranscript,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          conversation_id: convId,
+          content: '<USER_REQUEST>Hello</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: new Date().toISOString(),
+          conversation_id: convId,
+          content: 'The following is a <SYSTEM_MESSAGE> injected by SessionStart hook',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const activeHookExec = getAntigravityExecution(
+      {
+        conversationId: convId,
+        title: 'Test',
+        cwd: tempRoot,
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        notFullyIdle: true,
+        killed: false,
+        projectId: 'proj-1',
+      },
+      hookTranscript,
+    );
+    assert.equal(activeHookExec.state, 'RUNNING', 'Active turn with SessionStart hook SYSTEM_MESSAGE must stay RUNNING');
+
+    const oldDate = new Date(Date.now() - 20_000);
+    utimesSync(hookTranscript, oldDate, oldDate);
+    const idleHookExec = getAntigravityExecution(
+      {
+        conversationId: convId,
+        title: 'Test',
+        cwd: tempRoot,
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        notFullyIdle: false,
+        killed: false,
+        projectId: 'proj-1',
+      },
+      hookTranscript,
+    );
+    assert.equal(idleHookExec.state, 'IDLE', 'Completed/idle turn with old SYSTEM_MESSAGE must resolve to IDLE');
   } finally {
     await client.close();
   }

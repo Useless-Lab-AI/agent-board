@@ -343,7 +343,7 @@ export const jaJP: Translations = {
     generatingHint: '最新の進捗を要約中…',
     channelMenuTitle: '実況モデルチャネル',
     channelAuto: '自動選択（推奨）',
-    channelAutoDesc: 'Antigravity Flash ➔ Codex ➔ Claude 低推論モードへ自動フォールバック',
+    channelAutoDesc: 'Codex ➔ Claude 高速サイレント自動フォールバック（OS通知なし）',
     channelUnavailable: '利用不可',
     refreshNow: '実況を今すぐ更新',
     pauseBtn: 'AI実況を一時停止',

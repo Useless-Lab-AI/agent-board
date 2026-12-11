@@ -1,19 +1,15 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
-  readSync,
   statSync,
   unlinkSync,
-  watch,
-  type FSWatcher,
+  writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type {
   BroadcastChannelChoice,
   BroadcastChannelStatus,
@@ -25,31 +21,156 @@ import type {
 } from '../shared/types.js';
 import { getAgentApiRunner } from './antigravity-client.js';
 import {
-  invalidateAntigravityCredentialsCache,
-  pickAntigravityFastModel,
+  deleteAntigravityConversationRpc,
   resolveAntigravityCredentials,
-  resolveAntigravityProjectId,
-  sendAntigravityUserMessage,
-  type AntigravityCredentials,
-  type AntigravityFastModel,
 } from './antigravity-ls.js';
-import { getAntigravityTranscriptStatus } from './antigravity-meta.js';
-import {
-  BROADCASTER_PROMPT_PREFIX,
-  BROADCASTER_SESSION_TITLE,
-  type Discovery,
-  type NativeSession,
-} from './discovery.js';
+import type { Discovery, NativeSession } from './discovery.js';
 import type { EventReader } from './event-reader.js';
 import { hash } from './security.js';
 import type { SessionStore } from './session-store.js';
 
-const execFileAsync = promisify(execFile);
-
-const MAX_AG_BROADCASTER_TURNS = 25;
-const RUNNING_COOLDOWN_MS = 9_000;
-const CHANNEL_BACKOFF_MS = 45_000;
+const DEFAULT_BROADCAST_COOLDOWN_MS = 5 * 60_000; // >= 5 minutes between background AI summaries
+const RUNNING_COOLDOWN_MS = Math.max(
+  1_000,
+  Number(process.env.AGENT_BOARD_BROADCAST_COOLDOWN_MS) || DEFAULT_BROADCAST_COOLDOWN_MS,
+);
+const CHANNEL_BACKOFF_MS = 20_000;
 const CLI_PROBE_TTL_MS = 120_000;
+const IN_FLIGHT_WATCHDOG_MS = 45_000;
+const RECOVERY_DELAYS_MS = [10_000, 30_000, 120_000, 300_000];
+const CODEX_TASK_STARTED_WINDOW_MS = 300_000;
+
+interface ResolvedCliExecutable {
+  command: string;
+  prefixArgs: string[];
+  envPatch?: Record<string, string>;
+}
+
+function killChildTree(child: ChildProcess): void {
+  const pid = child.pid;
+  try {
+    child.stdin?.destroy();
+  } catch {}
+  try {
+    child.stdout?.destroy();
+  } catch {}
+  try {
+    child.stderr?.destroy();
+  } catch {}
+  if (process.platform === 'win32' && pid && pid > 0) {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.on('error', () => {});
+      killer.unref();
+    } catch {}
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    try {
+      child.kill();
+    } catch {}
+  }
+}
+
+function withHardTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function runProcessWithTimeout(opts: {
+  command: string;
+  args: string[];
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  shell?: boolean;
+  stdinText?: string;
+  timeoutMs: number;
+  timeoutLabel: string;
+  allowNonZeroWithOutput?: () => boolean;
+}): Promise<{ stdout: string; stderr: string; code: number | null }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let out = '';
+    let err = '';
+    let child: ChildProcess;
+
+    try {
+      child = spawn(opts.command, opts.args, {
+        cwd: opts.cwd,
+        env: opts.env,
+        shell: opts.shell ?? false,
+        windowsHide: true,
+        stdio: [opts.stdinText !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      });
+    } catch (spawnErr) {
+      reject(spawnErr);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      killChildTree(child);
+      reject(new Error(opts.timeoutLabel));
+    }, opts.timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.on('data', (d) => {
+      out += d.toString('utf8');
+    });
+    child.stderr?.on('data', (d) => {
+      err += d.toString('utf8');
+    });
+    child.on('error', (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killChildTree(child);
+      reject(e);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0 && !opts.allowNonZeroWithOutput?.() && !out.trim()) {
+        reject(new Error(err.trim() || `${opts.command} exited with code ${code}`));
+        return;
+      }
+      resolve({ stdout: out, stderr: err, code });
+    });
+
+    if (opts.stdinText !== undefined && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.write(opts.stdinText);
+      child.stdin.end();
+    }
+  });
+}
 
 interface StoredAgSession {
   cascadeId: string;
@@ -129,33 +250,49 @@ export interface ProgressBroadcasterOptions {
   antigravityHome: string;
   getViews: () => SessionView[];
   hasActiveViewers: () => boolean;
+  isInitialized?: () => boolean;
   onBroadcast: (state: BroadcastState) => void;
 }
 
 export class ProgressBroadcaster {
   private readonly sandboxDir: string;
+  private readonly minimalCodexHome: string;
+  private readonly startedAt = Date.now();
   private enabled: boolean;
   private channelPreference: BroadcastChannelChoice;
   private locale: string;
-  private agSession: StoredAgSession | null = null;
   private hiddenNativeIds = new Set<string>();
 
   private state: BroadcastState;
+  private seq = 1;
+  private evalEpoch = 0;
+  private lastLocalSignature = '';
   private lastSummarizedSignature = '';
   private lastMilestoneSignature = '';
   private lastLlmCompletedAt = 0;
+  private degradedFromPreferred = false;
   private inFlight = false;
+  private inFlightStartedAt = 0;
   private pendingEvaluate = false;
+  private pendingForceWake = false;
+  private pendingForceProbe = false;
   private debounceTimer?: NodeJS.Timeout;
+  private debounceScheduledImmediate = false;
   private cooldownTimer?: NodeJS.Timeout;
+  private recoveryTimer?: NodeJS.Timeout;
+  private activeWindowTimer?: NodeJS.Timeout;
+  private recoveryAttempt = 0;
   private closed = false;
 
   private channelBackoffUntil = new Map<Provider, number>();
-  private cliExistsCache = new Map<string, { ok: boolean; checkedAt: number }>();
+  private cliResolveCache = new Map<
+    string,
+    { resolved: ResolvedCliExecutable | null; checkedAt: number }
+  >();
   private codexCacheMemo?: { mtimeMs: number; model: CodexFastModel | null };
+  private minimalCodexSyncSig = '';
   private lastResolvedClaudeModel = 'Claude Haiku (Low)';
   private cachedChannelStatuses: BroadcastChannelStatus[] = [
-    { provider: 'antigravity', available: false, model: null },
     { provider: 'codex', available: false, model: null },
     { provider: 'claude', available: false, model: null },
   ];
@@ -164,19 +301,30 @@ export class ProgressBroadcaster {
 
   constructor(private readonly opts: ProgressBroadcasterOptions) {
     this.sandboxDir = path.join(opts.store.directory, 'broadcaster-sandbox');
+    this.minimalCodexHome = path.join(this.sandboxDir, 'codex-home');
     try {
       mkdirSync(this.sandboxDir, { recursive: true });
     } catch {}
 
     this.enabled = opts.store.getSetting('broadcaster_enabled') !== '0';
     const savedPref = opts.store.getSetting('broadcaster_channel_pref');
-    this.channelPreference =
-      savedPref === 'antigravity' || savedPref === 'codex' || savedPref === 'claude'
-        ? savedPref
-        : 'auto';
+    if (savedPref === 'antigravity') {
+      // Antigravity Desktop fires OS Toast Notifications on every Hub conversation turn; migrate to silent auto
+      this.channelPreference = 'auto';
+      const backoffMs = Math.max(
+        CHANNEL_BACKOFF_MS,
+        RECOVERY_DELAYS_MS[Math.min(this.recoveryAttempt, RECOVERY_DELAYS_MS.length - 1)],
+      );
+      try {
+        opts.store.setSetting('broadcaster_channel_pref', 'auto');
+      } catch {}
+    } else {
+      this.channelPreference = savedPref === 'codex' || savedPref === 'claude' ? savedPref : 'auto';
+    }
     this.locale = opts.store.getSetting('broadcaster_locale') || 'zh-CN';
 
     // Restore hidden native IDs so historical broadcaster sessions never leak into the board
+    const legacyAgIdsToDelete = new Set<string>();
     try {
       const rawHidden = opts.store.getSetting('broadcaster_hidden_ids');
       if (rawHidden) {
@@ -186,22 +334,35 @@ export class ProgressBroadcaster {
             if (typeof id === 'string' && id) {
               this.hiddenNativeIds.add(id);
               opts.discovery.ignoredNativeIds.add(id);
+              legacyAgIdsToDelete.add(id);
             }
           }
         }
       }
     } catch {}
 
+    let hadStoredAgSession = false;
     try {
       const rawAg = opts.store.getSetting('broadcaster_ag_session');
       if (rawAg) {
+        hadStoredAgSession = true;
         const parsed = JSON.parse(rawAg) as StoredAgSession;
         if (parsed && typeof parsed.cascadeId === 'string' && parsed.cascadeId) {
-          this.agSession = parsed;
           this.registerHiddenNativeId(parsed.cascadeId);
+          legacyAgIdsToDelete.add(parsed.cascadeId);
         }
+        opts.store.setSetting('broadcaster_ag_session', '');
       }
     } catch {}
+
+    if (
+      (hadStoredAgSession ||
+        (legacyAgIdsToDelete.size > 0 &&
+          opts.store.getSetting('broadcaster_ag_cleaned') !== '1')) &&
+      !process.env.AGENT_BOARD_ANTIGRAVITY_HOME
+    ) {
+      void this.cleanupLegacyAntigravitySessions([...legacyAgIdsToDelete]);
+    }
 
     let restoredCached: Partial<BroadcastState> | null = null;
     let restoredSig = '';
@@ -216,11 +377,17 @@ export class ProgressBroadcaster {
       }
     } catch {}
 
+    const restoredChannel =
+      restoredCached?.activeChannel === 'codex' || restoredCached?.activeChannel === 'claude'
+        ? restoredCached.activeChannel
+        : null;
+
     this.state = {
+      seq: this.seq,
       enabled: this.enabled,
       channelPreference: this.channelPreference,
-      activeChannel: restoredCached?.activeChannel ?? null,
-      activeModel: restoredCached?.activeModel ?? null,
+      activeChannel: restoredChannel,
+      activeModel: restoredChannel ? (restoredCached?.activeModel ?? null) : null,
       generating: false,
       mode: restoredCached?.mode ?? 'idle',
       headline: restoredCached?.headline ?? '',
@@ -230,7 +397,10 @@ export class ProgressBroadcaster {
       error: null,
     };
     if (restoredSig) {
-      this.lastSummarizedSignature = restoredSig;
+      this.lastLocalSignature = restoredSig;
+      if (restoredChannel) {
+        this.lastSummarizedSignature = restoredSig;
+      }
     }
   }
 
@@ -245,6 +415,67 @@ export class ProgressBroadcaster {
     // Keep most recent 50 IDs persisted
     const arr = [...this.hiddenNativeIds].slice(-50);
     this.opts.store.setSetting('broadcaster_hidden_ids', JSON.stringify(arr));
+  }
+
+  private async cleanupLegacyAntigravitySessions(cascadeIds: string[]) {
+    if (cascadeIds.length === 0) return;
+    try {
+      const runner = await getAgentApiRunner(this.opts.antigravityHome);
+      const creds = await resolveAntigravityCredentials(runner?.exe, this.opts.antigravityHome);
+      if (!creds) return;
+      for (const id of cascadeIds) {
+        if (this.closed) return;
+        await deleteAntigravityConversationRpc(creds, id).catch(() => {});
+      }
+      this.opts.store.setSetting('broadcaster_ag_cleaned', '1');
+    } catch {}
+  }
+
+  private clearRecoveryTimer() {
+    if (this.recoveryTimer) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = undefined;
+    }
+  }
+
+  private scheduleRecovery() {
+    this.clearRecoveryTimer();
+    if (this.closed || !this.enabled) return;
+    if (!this.opts.hasActiveViewers()) return;
+
+    const now = Date.now();
+    let earliestBackoffWait = Infinity;
+    for (const [, until] of this.channelBackoffUntil) {
+      if (until > now) {
+        earliestBackoffWait = Math.min(earliestBackoffWait, until - now + 250);
+      } else {
+        earliestBackoffWait = Math.min(earliestBackoffWait, 300);
+      }
+    }
+
+    let delayMs: number;
+    if (earliestBackoffWait < Infinity) {
+      delayMs = Math.max(300, Math.min(earliestBackoffWait, 30_000));
+    } else if (!this.state.activeChannel) {
+      delayMs =
+        RECOVERY_DELAYS_MS[Math.min(this.recoveryAttempt, RECOVERY_DELAYS_MS.length - 1)];
+      this.recoveryAttempt += 1;
+    } else {
+      return;
+    }
+
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = undefined;
+      if (this.closed || !this.enabled) return;
+      const nowInner = Date.now();
+      for (const [prov, until] of this.channelBackoffUntil) {
+        if (until <= nowInner) {
+          this.channelBackoffUntil.delete(prov);
+        }
+      }
+      void this.evaluate(true, true);
+    }, delayMs);
+    this.recoveryTimer.unref?.();
   }
 
   shouldIgnoreWatchedFile(rootDir: string, relativeFilename: string): boolean {
@@ -262,6 +493,7 @@ export class ProgressBroadcaster {
   getState(): BroadcastState {
     return {
       ...this.state,
+      seq: this.seq,
       enabled: this.enabled,
       channelPreference: this.channelPreference,
       availableChannels: this.cachedChannelStatuses,
@@ -275,25 +507,50 @@ export class ProgressBroadcaster {
     refresh?: boolean;
   }): Promise<BroadcastState> {
     let forceRun = Boolean(patch.refresh);
+    let settingsChanged = false;
+
+    if (patch.refresh) {
+      this.evalEpoch += 1;
+      this.channelBackoffUntil.clear();
+      this.degradedFromPreferred = false;
+    }
 
     if (typeof patch.enabled === 'boolean' && patch.enabled !== this.enabled) {
       this.enabled = patch.enabled;
       this.opts.store.setSetting('broadcaster_enabled', this.enabled ? '1' : '0');
       this.state.enabled = this.enabled;
       this.state.error = null;
-      if (this.enabled) forceRun = true;
+      this.evalEpoch += 1;
+      settingsChanged = true;
+      if (this.enabled) {
+        this.channelBackoffUntil.clear();
+        this.degradedFromPreferred = false;
+        forceRun = true;
+      } else {
+        this.state.generating = false;
+        this.clearRecoveryTimer();
+        if (this.cooldownTimer) {
+          clearTimeout(this.cooldownTimer);
+          this.cooldownTimer = undefined;
+        }
+      }
     }
 
+    const normalizedPref: BroadcastChannelChoice | undefined =
+      patch.channelPreference === 'antigravity' ? 'auto' : patch.channelPreference;
     if (
-      patch.channelPreference &&
-      ['auto', 'antigravity', 'codex', 'claude'].includes(patch.channelPreference) &&
-      patch.channelPreference !== this.channelPreference
+      normalizedPref &&
+      ['auto', 'codex', 'claude'].includes(normalizedPref) &&
+      normalizedPref !== this.channelPreference
     ) {
-      this.channelPreference = patch.channelPreference;
+      this.channelPreference = normalizedPref;
       this.opts.store.setSetting('broadcaster_channel_pref', this.channelPreference);
       this.state.channelPreference = this.channelPreference;
       this.state.error = null;
+      this.evalEpoch += 1;
       this.channelBackoffUntil.clear();
+      this.degradedFromPreferred = false;
+      settingsChanged = true;
       forceRun = true;
     }
 
@@ -304,59 +561,276 @@ export class ProgressBroadcaster {
     ) {
       this.locale = patch.locale;
       this.opts.store.setSetting('broadcaster_locale', this.locale);
+      settingsChanged = true;
       forceRun = true;
     }
 
-    await this.probeChannels(forceRun);
     if (forceRun) {
+      this.recoveryAttempt = 0;
+      this.clearRecoveryTimer();
+      await this.probeChannels(true);
       this.lastSummarizedSignature = '';
       this.lastLlmCompletedAt = 0;
+    } else if (this.lastChannelProbeAt === 0) {
+      void this.probeChannels(false).then(() => {
+        if (this.enabled && !this.closed) {
+          this.notifySessionsChanged({ immediate: false, forceViewerWake: true });
+        }
+      });
     }
-    this.notifySessionsChanged({ immediate: forceRun, forceViewerWake: forceRun });
+
+    if (settingsChanged || forceRun) {
+      this.emit();
+    }
+
+    if (
+      this.enabled &&
+      (forceRun || settingsChanged || !this.lastLocalSignature || !this.state.activeChannel)
+    ) {
+      this.notifySessionsChanged({
+        immediate: forceRun,
+        forceViewerWake: true,
+        forceProbe: forceRun,
+      });
+    }
     return this.getState();
   }
 
   onViewerConnected() {
+    this.recoveryAttempt = 0;
     void this.probeChannels(false).then(() => {
-      this.notifySessionsChanged({ immediate: false, forceViewerWake: true });
+      if (!this.closed) {
+        this.notifySessionsChanged({ immediate: false, forceViewerWake: true });
+      }
     });
   }
 
-  notifySessionsChanged(opts?: { immediate?: boolean; forceViewerWake?: boolean }) {
+  notifySessionsChanged(opts?: {
+    immediate?: boolean;
+    forceViewerWake?: boolean;
+    forceProbe?: boolean;
+  }) {
     if (this.closed) return;
-    if (this.debounceTimer) clearTimeout(this.debounceTimer);
-    const delay = opts?.immediate ? 40 : 260;
+    if (opts?.forceViewerWake) this.pendingForceWake = true;
+    if (opts?.forceProbe) this.pendingForceProbe = true;
+    const wantImmediate = Boolean(opts?.immediate);
+
+    if (this.debounceTimer) {
+      if (wantImmediate && !this.debounceScheduledImmediate) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = undefined;
+      } else {
+        // Coalesce into existing timer so continuous streaming never starves evaluation
+        return;
+      }
+    }
+
+    this.debounceScheduledImmediate = wantImmediate;
+    const delay = wantImmediate ? 40 : 260;
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = undefined;
-      void this.evaluate(Boolean(opts?.forceViewerWake));
+      this.debounceScheduledImmediate = false;
+      void this.evaluate(false, false);
     }, delay);
   }
 
   close() {
     this.closed = true;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    this.debounceScheduledImmediate = false;
     if (this.cooldownTimer) clearTimeout(this.cooldownTimer);
+    if (this.activeWindowTimer) clearTimeout(this.activeWindowTimer);
+    this.clearRecoveryTimer();
   }
 
   private emit() {
     if (this.closed) return;
+    this.seq += 1;
+    this.state.seq = this.seq;
     this.opts.onBroadcast(this.getState());
   }
 
-  private async checkCliAvailable(bin: 'codex' | 'claude'): Promise<boolean> {
+  private resolveCliExecutable(bin: 'codex' | 'claude'): ResolvedCliExecutable | null {
     const now = Date.now();
-    const cached = this.cliExistsCache.get(bin);
+    const cached = this.cliResolveCache.get(bin);
     if (cached && now - cached.checkedAt < CLI_PROBE_TTL_MS) {
-      return cached.ok;
+      return cached.resolved;
     }
-    const locator = process.platform === 'win32' ? 'where.exe' : 'which';
+
+    const pathEnv = process.env.PATH || process.env.Path || '';
+    const dirs = pathEnv
+      .split(path.delimiter)
+      .map((d) => d.trim().replace(/^"+|"+$/g, ''))
+      .filter(Boolean);
+
+    let resolved: ResolvedCliExecutable | null = null;
+
+    if (process.platform === 'win32') {
+      for (const dir of dirs) {
+        const directExe = path.join(dir, `${bin}.exe`);
+        if (existsSync(directExe)) {
+          resolved = { command: directExe, prefixArgs: [] };
+          break;
+        }
+
+        const cmdCandidate =
+          [path.join(dir, `${bin}.cmd`), path.join(dir, `${bin}.CMD`), path.join(dir, `${bin}.bat`)].find(
+            (p) => existsSync(p),
+          ) ?? '';
+        if (!cmdCandidate) continue;
+
+        // Unwrap npm/pnpm .cmd shims to native .exe directly so we NEVER spawn cmd.exe or codex.js (which omits windowsHide)
+        if (bin === 'claude') {
+          const nativeClaude = path.join(
+            dir,
+            'node_modules',
+            '@anthropic-ai',
+            'claude-code',
+            'bin',
+            'claude.exe',
+          );
+          if (existsSync(nativeClaude)) {
+            resolved = { command: nativeClaude, prefixArgs: [] };
+            break;
+          }
+        }
+
+        const backoffMs = Math.max(
+        CHANNEL_BACKOFF_MS,
+        RECOVERY_DELAYS_MS[Math.min(this.recoveryAttempt, RECOVERY_DELAYS_MS.length - 1)],
+      );
+      try {
+          const rawCmd = readFileSync(cmdCandidate, 'utf8');
+          if (bin === 'claude') {
+            const claudeMatch = rawCmd.match(/([^\s"']*claude\.exe)/i);
+            if (claudeMatch) {
+              const rel = claudeMatch[1].replace(/%~dp0|%dp0%/gi, `${dir}${path.sep}`);
+              const norm = path.normalize(rel);
+              if (existsSync(norm)) {
+                resolved = { command: norm, prefixArgs: [] };
+                break;
+              }
+            }
+          } else if (bin === 'codex') {
+            const jsMatch = rawCmd.match(/([^\r\n"']*@openai[\\/]codex[\\/]bin[\\/]codex\.js)/i);
+            if (jsMatch) {
+              const rawJs = jsMatch[1].replace(/%~dp0|%dp0%/gi, `${dir}${path.sep}`);
+              const codexJsPath = path.normalize(rawJs);
+              const codexPkgDir = path.resolve(path.dirname(codexJsPath), '..');
+              const triple =
+                process.arch === 'arm64'
+                  ? 'aarch64-pc-windows-msvc'
+                  : 'x86_64-pc-windows-msvc';
+              const pkgShort =
+                process.arch === 'arm64' ? 'codex-win32-arm64' : 'codex-win32-x64';
+              const candidateExes = [
+                path.join(codexPkgDir, 'vendor', triple, 'bin', 'codex.exe'),
+                path.resolve(codexPkgDir, '..', pkgShort, 'vendor', triple, 'bin', 'codex.exe'),
+              ];
+              // Also handle pnpm virtual store layout: @openai+codex@X -> @openai+codex@X-win32-x64
+              const pnpmStoreDir = path.resolve(codexPkgDir, '..', '..', '..');
+              const pnpmEntryName = path.basename(pnpmStoreDir);
+              if (pnpmEntryName.startsWith('@openai+codex@')) {
+                const suffix = process.arch === 'arm64' ? '-win32-arm64' : '-win32-x64';
+                candidateExes.push(
+                  path.resolve(
+                    pnpmStoreDir,
+                    '..',
+                    `${pnpmEntryName}${suffix}`,
+                    'node_modules',
+                    '@openai',
+                    'codex',
+                    'vendor',
+                    triple,
+                    'bin',
+                    'codex.exe',
+                  ),
+                );
+                candidateExes.push(
+                  path.resolve(
+                    pnpmStoreDir,
+                    '..',
+                    `${pnpmEntryName}${suffix}`,
+                    'node_modules',
+                    '@openai',
+                    pkgShort,
+                    'vendor',
+                    triple,
+                    'bin',
+                    'codex.exe',
+                  ),
+                );
+              }
+              const hitExe = candidateExes.find((p) => existsSync(p));
+              if (hitExe) {
+                resolved = {
+                  command: hitExe,
+                  prefixArgs: [],
+                  envPatch: { CODEX_MANAGED_PACKAGE_ROOT: codexPkgDir },
+                };
+                break;
+              }
+            }
+          }
+        } catch {}
+
+        // Fallback to cmd.exe wrapper (e.g., synthetic mock .cmd in isolated tests)
+        resolved = {
+          command: 'cmd.exe',
+          prefixArgs: ['/d', '/s', '/c', cmdCandidate],
+        };
+        break;
+      }
+    } else {
+      for (const dir of dirs) {
+        const candidate = path.join(dir, bin);
+        if (existsSync(candidate)) {
+          resolved = { command: candidate, prefixArgs: [] };
+          break;
+        }
+      }
+    }
+
+    this.cliResolveCache.set(bin, { resolved, checkedAt: now });
+    return resolved;
+  }
+
+  private checkCliAvailable(bin: 'codex' | 'claude'): boolean {
+    return this.resolveCliExecutable(bin) !== null;
+  }
+
+  private resolveDirectCodexHttpConfig(): { baseUrl: string; apiKey: string; defaultModel: string } | null {
     try {
-      await execFileAsync(locator, [bin], { timeout: 2500, windowsHide: true });
-      this.cliExistsCache.set(bin, { ok: true, checkedAt: now });
-      return true;
+      const authPath = path.join(this.opts.codexHome, 'auth.json');
+      const cfgPath = path.join(this.opts.codexHome, 'config.toml');
+      const auth = existsSync(authPath) ? JSON.parse(readFileSync(authPath, 'utf8')) : {};
+      const rawCfg = existsSync(cfgPath) ? readFileSync(cfgPath, 'utf8') : '';
+
+      const defaultModel = rawCfg.match(/^\s*model\s*=\s*"([^"]+)"/m)?.[1]?.trim() || '';
+      const activeProv = rawCfg.match(/^\s*model_provider\s*=\s*"([^"]+)"/m)?.[1]?.trim() || '';
+
+      let baseUrl = 'https://api.openai.com';
+      let envKeyName = '';
+      if (activeProv) {
+        const escaped = activeProv.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const secMatch = rawCfg.match(
+          new RegExp(`\\[model_providers\\.${escaped}\\]([\\s\\S]*?)(?=\\n\\[|$)`),
+        );
+        const sec = secMatch?.[1] || '';
+        const parsedBase = sec.match(/^\s*base_url\s*=\s*"([^"]+)"/m)?.[1]?.trim();
+        if (parsedBase) baseUrl = parsedBase;
+        envKeyName = sec.match(/^\s*env_key\s*=\s*"([^"]+)"/m)?.[1]?.trim() || '';
+      }
+
+      const apiKey =
+        (envKeyName && process.env[envKeyName]?.trim()) ||
+        (typeof auth?.OPENAI_API_KEY === 'string' ? auth.OPENAI_API_KEY.trim() : '') ||
+        '';
+      if (!apiKey) return null;
+
+      return { baseUrl: baseUrl.replace(/\/+$/, ''), apiKey, defaultModel };
     } catch {
-      this.cliExistsCache.set(bin, { ok: false, checkedAt: now });
-      return false;
+      return null;
     }
   }
 
@@ -385,6 +859,7 @@ export class ProgressBroadcaster {
         > = [];
 
         for (const m of list) {
+          if (m?.visibility === 'hide') continue;
           const slug = String(m?.slug ?? m?.id ?? '').trim();
           if (!slug) continue;
           const lower = slug.toLowerCase();
@@ -494,46 +969,33 @@ export class ProgressBroadcaster {
     if (!force && this.inFlightProbe) {
       return this.inFlightProbe;
     }
+    if (force) {
+      this.cliResolveCache.clear();
+    }
 
-    const run = (async () => {
-      // 1. Antigravity probe
-      let agModel: AntigravityFastModel | null = null;
-      const isIsolatedAgTest = Boolean(process.env.AGENT_BOARD_ANTIGRAVITY_HOME);
-      if (!isIsolatedAgTest) {
-        try {
-          const runner = await getAgentApiRunner(this.opts.antigravityHome);
-          const creds = await resolveAntigravityCredentials(runner?.exe);
-          if (creds) {
-            agModel = await pickAntigravityFastModel(creds);
-          }
-        } catch {}
-      }
-
-      // 2. Codex probe
+    const inner = async (): Promise<BroadcastChannelStatus[]> => {
+      // Zero-subprocess probe: pure fs/config checks only (never spawns where.exe or Antigravity Hub)
+      // 1. Codex probe (Direct in-process HTTP API or native codex.exe)
       let codexModel: CodexFastModel | null = null;
       const hasCodexHome =
         existsSync(path.join(this.opts.codexHome, 'auth.json')) ||
         existsSync(path.join(this.opts.codexHome, 'config.toml'));
-      if (hasCodexHome && (await this.checkCliAvailable('codex'))) {
+      const hasDirectHttp = this.resolveDirectCodexHttpConfig() !== null;
+      if (hasCodexHome && (hasDirectHttp || this.checkCliAvailable('codex'))) {
         codexModel = this.pickCodexFastModel();
       }
 
-      // 3. Claude probe
+      // 2. Claude probe
       let claudeAvailable = false;
       const hasClaudeHome =
         existsSync(path.join(this.opts.claudeHome, '.credentials.json')) ||
         existsSync(path.join(this.opts.claudeHome, 'settings.json')) ||
         existsSync(path.join(this.opts.claudeHome, 'config.json'));
-      if (hasClaudeHome && (await this.checkCliAvailable('claude'))) {
+      if (hasClaudeHome && this.checkCliAvailable('claude')) {
         claudeAvailable = true;
       }
 
       this.cachedChannelStatuses = [
-        {
-          provider: 'antigravity',
-          available: Boolean(agModel),
-          model: agModel?.label ?? null,
-        },
         {
           provider: 'codex',
           available: Boolean(codexModel),
@@ -548,7 +1010,11 @@ export class ProgressBroadcaster {
       this.state.availableChannels = this.cachedChannelStatuses;
       this.lastChannelProbeAt = Date.now();
       return this.cachedChannelStatuses;
-    })();
+    };
+
+    const run = withHardTimeout(inner(), 15_000, 'Channel probe').catch(
+      () => this.cachedChannelStatuses,
+    );
 
     this.inFlightProbe = run;
     try {
@@ -560,9 +1026,25 @@ export class ProgressBroadcaster {
     }
   }
 
+  private scheduleActiveWindowExpiry(delayMs: number) {
+    if (this.activeWindowTimer) {
+      clearTimeout(this.activeWindowTimer);
+      this.activeWindowTimer = undefined;
+    }
+    if (this.closed || delayMs <= 0 || !Number.isFinite(delayMs)) return;
+    this.activeWindowTimer = setTimeout(() => {
+      this.activeWindowTimer = undefined;
+      if (!this.closed) {
+        this.notifySessionsChanged({ immediate: false });
+      }
+    }, Math.max(250, Math.min(delayMs, 95_000)));
+    this.activeWindowTimer.unref?.();
+  }
+
   private selectTargetSessions(): {
     mode: 'active' | 'recent_completed' | 'idle';
     targets: SessionView[];
+    nextWindowExpiryMs: number | null;
   } {
     const all = this.opts
       .getViews()
@@ -570,16 +1052,46 @@ export class ProgressBroadcaster {
       .sort((a, b) => b.updatedAt - a.updatedAt || a.order - b.order);
 
     if (all.length === 0) {
-      return { mode: 'idle', targets: [] };
+      return { mode: 'idle', targets: [], nextWindowExpiryMs: null };
     }
 
-    const active = all.filter(
-      (s) =>
+    const now = Date.now();
+    let nextWindowExpiryMs: number | null = null;
+    const active = all.filter((s) => {
+      if (
         s.execution === 'WAITING_APPROVAL' ||
         s.execution === 'WAITING_INPUT' ||
         s.execution === 'RUNNING' ||
-        s.activity?.label === '近期有输出',
-    );
+        s.activity?.label === '近期有输出'
+      ) {
+        return true;
+      }
+      if (s.execution === 'UNKNOWN') {
+        const age = now - s.updatedAt;
+        if (
+          s.stateReason === '已观测任务开始，尚无当前运行端证据' &&
+          age >= 0 &&
+          age < CODEX_TASK_STARTED_WINDOW_MS
+        ) {
+          const rem = CODEX_TASK_STARTED_WINDOW_MS - age + 200;
+          nextWindowExpiryMs =
+            nextWindowExpiryMs === null ? rem : Math.min(nextWindowExpiryMs, rem);
+          return true;
+        }
+        if (
+          (!s.activity || s.updatedAt > s.activity.observedAt + 500) &&
+          s.updatedAt > this.startedAt &&
+          age >= 0 &&
+          age < 30_000
+        ) {
+          const rem = 30_000 - age + 200;
+          nextWindowExpiryMs =
+            nextWindowExpiryMs === null ? rem : Math.min(nextWindowExpiryMs, rem);
+          return true;
+        }
+      }
+      return false;
+    });
 
     if (active.length > 0) {
       const rank = (s: SessionView) => {
@@ -589,13 +1101,31 @@ export class ProgressBroadcaster {
         return 3;
       };
       active.sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt);
-      return { mode: 'active', targets: active.slice(0, 4) };
+      return { mode: 'active', targets: active.slice(0, 4), nextWindowExpiryMs };
     }
 
-    // No active tasks: keep bar permanently populated with the 1~2 most recently completed/updated tasks
+    // No active tasks: keep bar populated with up to 2 recent distinct-project tasks so periodic cron jobs don't crowd out real work
+    const recentTargets: SessionView[] = [];
+    const seenProjectKeys = new Set<string>();
+    for (const s of all) {
+      const projKey = (s.cwd || '').trim().toLowerCase() || s.id;
+      if (seenProjectKeys.has(projKey)) continue;
+      seenProjectKeys.add(projKey);
+      recentTargets.push(s);
+      if (recentTargets.length >= 2) break;
+    }
+    if (recentTargets.length < 2) {
+      for (const s of all) {
+        if (!recentTargets.some((r) => r.id === s.id)) {
+          recentTargets.push(s);
+          if (recentTargets.length >= 2) break;
+        }
+      }
+    }
     return {
       mode: 'recent_completed',
-      targets: all.slice(0, 2),
+      targets: recentTargets,
+      nextWindowExpiryMs: null,
     };
   }
 
@@ -607,6 +1137,10 @@ export class ProgressBroadcaster {
     const nativeSession: NativeSession | undefined = this.opts.discovery.sessions.get(view.id);
     let recentItems: DisplayEvent[] = [];
     if (nativeSession && nativeSession.files.length > 0) {
+      const backoffMs = Math.max(
+        CHANNEL_BACKOFF_MS,
+        RECOVERY_DELAYS_MS[Math.min(this.recoveryAttempt, RECOVERY_DELAYS_MS.length - 1)],
+      );
       try {
         const page = await this.opts.events.page(nativeSession, undefined, 12);
         recentItems = page.items;
@@ -682,16 +1216,63 @@ export class ProgressBroadcaster {
     return joined.length > 78 ? `${joined.slice(0, 78)}…` : joined;
   }
 
-  private async evaluate(forceViewerWake = false) {
+  private hasRunnableChannel(now = Date.now()): boolean {
+    for (const provider of this.getOrderedChannels()) {
+      const backoff = this.channelBackoffUntil.get(provider) ?? 0;
+      if (backoff > now) continue;
+      const status = this.cachedChannelStatuses.find((c) => c.provider === provider);
+      if (status?.available) return true;
+    }
+    return false;
+  }
+
+  private async evaluate(forceViewerWake = false, forceProbe = false) {
     if (this.closed) return;
-    if (this.inFlight) {
-      this.pendingEvaluate = true;
+
+    // Do not wipe restored cached broadcast state before initial session discovery finishes
+    if (this.opts.isInitialized && !this.opts.isInitialized()) {
+      if (forceViewerWake) this.pendingForceWake = true;
+      if (forceProbe) this.pendingForceProbe = true;
       return;
     }
 
-    const { mode, targets } = this.selectTargetSessions();
+    if (this.inFlight) {
+      if (this.inFlightStartedAt > 0 && Date.now() - this.inFlightStartedAt > IN_FLIGHT_WATCHDOG_MS) {
+        this.inFlight = false;
+        this.inFlightStartedAt = 0;
+        this.state.generating = false;
+        this.evalEpoch += 1;
+      } else {
+        this.pendingEvaluate = true;
+        if (forceViewerWake) this.pendingForceWake = true;
+        if (forceProbe) this.pendingForceProbe = true;
+        return;
+      }
+    }
+
+    const effectiveForceWake = forceViewerWake || this.pendingForceWake;
+    const effectiveForceProbe = forceProbe || this.pendingForceProbe;
+    this.pendingForceWake = false;
+    this.pendingForceProbe = false;
+
+    const { mode, targets, nextWindowExpiryMs } = this.selectTargetSessions();
+    if (nextWindowExpiryMs !== null) {
+      this.scheduleActiveWindowExpiry(nextWindowExpiryMs);
+    } else if (this.activeWindowTimer) {
+      clearTimeout(this.activeWindowTimer);
+      this.activeWindowTimer = undefined;
+    }
+
     if (mode === 'idle' || targets.length === 0) {
-      const changed = this.state.mode !== 'idle' || this.state.items.length > 0;
+      this.clearRecoveryTimer();
+      this.lastLocalSignature = '';
+      this.lastSummarizedSignature = '';
+      this.lastMilestoneSignature = '';
+      const changed =
+        this.state.mode !== 'idle' ||
+        this.state.items.length > 0 ||
+        this.state.generating ||
+        Boolean(this.state.headline);
       this.state = {
         ...this.state,
         generating: false,
@@ -715,6 +1296,7 @@ export class ProgressBroadcaster {
       items: digests.map((d) => [
         d.sessionId,
         d.execution,
+        d.stateReason,
         d.goal,
         d.recentSteps.join('|'),
       ]),
@@ -727,8 +1309,8 @@ export class ProgressBroadcaster {
       }),
     );
 
-    // If we haven't summarized this exact digest yet, make sure instant local data is reflected right away
-    if (digestSignature !== this.lastSummarizedSignature) {
+    // Reflect instant deterministic local data immediately when digest changes
+    if (digestSignature !== this.lastLocalSignature) {
       const prevMap = new Map(this.state.items.map((it) => [it.sessionId, it]));
       const nextItems: BroadcastItem[] = digests.map((d) => {
         const prev = prevMap.get(d.sessionId);
@@ -750,7 +1332,10 @@ export class ProgressBroadcaster {
       });
 
       const needsInstantHeadline =
-        !this.state.headline || this.state.mode !== mode || milestoneSignature !== this.lastMilestoneSignature;
+        !this.state.headline ||
+        this.state.mode !== mode ||
+        milestoneSignature !== this.lastMilestoneSignature ||
+        !this.state.activeChannel;
       this.state = {
         ...this.state,
         mode,
@@ -760,23 +1345,32 @@ export class ProgressBroadcaster {
         items: nextItems,
         updatedAt: Date.now(),
       };
+      this.lastLocalSignature = digestSignature;
       this.emit();
     }
 
-    // Skip LLM call if disabled, unchanged, or no UI viewers connected
-    if (!this.enabled) return;
-    if (digestSignature === this.lastSummarizedSignature) return;
-    if (!forceViewerWake && !this.opts.hasActiveViewers()) return;
+    // Skip LLM call if paused, already summarized on preferred channel, or no UI viewers connected
+    if (!this.enabled) {
+      this.clearRecoveryTimer();
+      return;
+    }
+    const needsLlm =
+      digestSignature !== this.lastSummarizedSignature || this.degradedFromPreferred;
+    if (!needsLlm) {
+      this.clearRecoveryTimer();
+      return;
+    }
+    if (!effectiveForceWake && !this.opts.hasActiveViewers()) return;
 
-    const isMilestoneChange = milestoneSignature !== this.lastMilestoneSignature;
     const elapsed = Date.now() - this.lastLlmCompletedAt;
-    if (!isMilestoneChange && !forceViewerWake && this.lastLlmCompletedAt > 0 && elapsed < RUNNING_COOLDOWN_MS) {
+    if (this.lastLlmCompletedAt > 0 && elapsed < RUNNING_COOLDOWN_MS) {
       if (!this.cooldownTimer) {
         const waitMs = Math.max(250, RUNNING_COOLDOWN_MS - elapsed);
         this.cooldownTimer = setTimeout(() => {
           this.cooldownTimer = undefined;
-          void this.evaluate(false);
+          void this.evaluate(false, false);
         }, waitMs);
+        this.cooldownTimer.unref?.();
       }
       return;
     }
@@ -787,12 +1381,54 @@ export class ProgressBroadcaster {
     }
 
     this.inFlight = true;
-    this.state.generating = true;
-    this.emit();
+    this.inFlightStartedAt = Date.now();
+    const runEpoch = ++this.evalEpoch;
+    let emittedGenerating = false;
 
     try {
-      await this.probeChannels(false);
+      await this.probeChannels(effectiveForceProbe);
+      if (runEpoch !== this.evalEpoch || !this.enabled || this.closed) {
+        return;
+      }
+
+      if (!this.hasRunnableChannel()) {
+        this.lastMilestoneSignature = milestoneSignature;
+        if (this.state.activeChannel !== null || this.state.generating) {
+          this.state = {
+            ...this.state,
+            activeChannel: null,
+            activeModel: null,
+            generating: false,
+            mode,
+            headline: this.buildDeterministicHeadline(mode, digests),
+            items: digests.map((d) => ({
+              sessionId: d.sessionId,
+              provider: d.provider,
+              sessionTitle: d.title,
+              projectName: d.projectName,
+              execution: d.execution,
+              summary: d.fallbackSummary,
+              updatedAt: d.updatedAt,
+            })),
+            updatedAt: Date.now(),
+            availableChannels: this.cachedChannelStatuses,
+          };
+          this.emit();
+        }
+        this.scheduleRecovery();
+        return;
+      }
+
+      this.state.generating = true;
+      emittedGenerating = true;
+      this.emit();
+
       const llmRes = await this.invokeWithFallback(mode, digests);
+      if (runEpoch !== this.evalEpoch || !this.enabled || this.closed) {
+        this.state.generating = false;
+        return;
+      }
+
       if (llmRes) {
         const itemSummaryMap = new Map<string, string>();
         for (const it of llmRes.items) {
@@ -827,8 +1463,11 @@ export class ProgressBroadcaster {
           error: null,
         };
         this.lastSummarizedSignature = digestSignature;
+        this.lastLocalSignature = digestSignature;
         this.lastMilestoneSignature = milestoneSignature;
         this.lastLlmCompletedAt = Date.now();
+        this.degradedFromPreferred = llmRes.degraded;
+        this.recoveryAttempt = 0;
 
         this.opts.store.setSetting(
           'broadcaster_cached_state',
@@ -844,29 +1483,64 @@ export class ProgressBroadcaster {
             },
           }),
         );
+
+        if (this.degradedFromPreferred) {
+          this.scheduleRecovery();
+        } else {
+          this.clearRecoveryTimer();
+        }
       } else {
-        // Cleanly remain on deterministic local summary if no LLM channel is currently reachable
-        this.state.generating = false;
-        this.lastSummarizedSignature = digestSignature;
+        // Do NOT lock lastSummarizedSignature when LLM channels failed — degrade cleanly and schedule auto-recovery
+        this.state = {
+          ...this.state,
+          activeChannel: null,
+          activeModel: null,
+          generating: false,
+          mode,
+          headline: this.buildDeterministicHeadline(mode, digests),
+          items: digests.map((d) => ({
+            sessionId: d.sessionId,
+            provider: d.provider,
+            sessionTitle: d.title,
+            projectName: d.projectName,
+            execution: d.execution,
+            summary: d.fallbackSummary,
+            updatedAt: d.updatedAt,
+          })),
+          updatedAt: Date.now(),
+          availableChannels: this.cachedChannelStatuses,
+        };
         this.lastMilestoneSignature = milestoneSignature;
+        this.scheduleRecovery();
       }
     } catch (err) {
       this.state.generating = false;
       this.state.error = (err as Error).message || null;
+      this.scheduleRecovery();
     } finally {
       this.inFlight = false;
-      this.emit();
+      this.inFlightStartedAt = 0;
+      if (emittedGenerating) {
+        this.emit();
+      }
       if (this.pendingEvaluate && !this.closed) {
         this.pendingEvaluate = false;
-        this.notifySessionsChanged({ immediate: false });
+        this.notifySessionsChanged({
+          immediate: false,
+          forceViewerWake: this.pendingForceWake,
+          forceProbe: this.pendingForceProbe,
+        });
       }
     }
+  }
+
+  private buildBroadcastSystemPrompt(): string {
+    return 'You are the live status bar summarizer for Agent Board, a developer session dashboard. Summarize the provided JSON task snapshot into a single-line raw JSON object {"headline":"...","items":[{"id":"s1","summary":"..."}]} in the requested language. Never call tools, never output markdown fences or extra text.';
   }
 
   private buildBroadcastPrompt(
     mode: 'active' | 'recent_completed',
     digests: SessionDigest[],
-    includeSessionBootstrapHeader: boolean,
   ): string {
     const langName =
       this.locale === 'en-US'
@@ -885,14 +1559,12 @@ export class ProgressBroadcaster {
       recent: d.recentSteps,
     }));
 
-    const header = includeSessionBootstrapHeader ? `${BROADCASTER_PROMPT_PREFIX}\n` : '';
     const modeRule =
       mode === 'active'
         ? '当前为【活跃任务实况模式】：精炼播报各会话正在做什么；若有 WAITING_APPROVAL 或 WAITING_INPUT，必须在 headline 最前面醒目提醒用户确认或回答。'
         : '当前为【空闲常驻复盘模式】：所有会话均已暂停或完成，请精炼概括这 1~2 个最近完成任务的核心成果摘要。';
 
-    return `${header}你是 Agent Board 顶栏的极速实况播报员。严禁调用任何工具、严禁读取文件、严禁输出任何多余解释或 Markdown 代码块，只输出一行合法 JSON。
-语言：${langName}
+    return `语言：${langName}
 ${modeRule}
 输出格式：{"headline":"全局一句话播报（<=44字，自然紧凑，点出项目名与核心动作/成果）","items":[{"id":"s1","summary":"该会话一句话进展或成果（<=24字动宾短语）"}]}
 快照数据：${JSON.stringify(compactPayload)}`;
@@ -911,6 +1583,10 @@ ${modeRule}
     const firstBrace = stripped.indexOf('{');
     const lastBrace = stripped.lastIndexOf('}');
     if (firstBrace >= 0 && lastBrace > firstBrace) {
+      const backoffMs = Math.max(
+        CHANNEL_BACKOFF_MS,
+        RECOVERY_DELAYS_MS[Math.min(this.recoveryAttempt, RECOVERY_DELAYS_MS.length - 1)],
+      );
       try {
         const parsed = JSON.parse(stripped.slice(firstBrace, lastBrace + 1));
         const headline =
@@ -940,9 +1616,11 @@ ${modeRule}
   }
 
   private getOrderedChannels(): Provider[] {
-    // Priority confirmed by user: Antigravity -> Codex -> Claude
-    const defaultOrder: Provider[] = ['antigravity', 'codex', 'claude'];
-    if (this.channelPreference === 'auto') return defaultOrder;
+    // Silent headless CLI channels only (never Antigravity Hub, which pops up OS notifications)
+    const defaultOrder: Provider[] = ['codex', 'claude'];
+    if (this.channelPreference === 'auto' || this.channelPreference === 'antigravity') {
+      return defaultOrder;
+    }
     return [
       this.channelPreference,
       ...defaultOrder.filter((p) => p !== this.channelPreference),
@@ -957,276 +1635,272 @@ ${modeRule}
     modelLabel: string;
     headline: string;
     items: Array<{ id: string; summary: string }>;
+    degraded: boolean;
   } | null> {
     const now = Date.now();
     const order = this.getOrderedChannels();
+    let skippedPreferred = false;
 
     for (const provider of order) {
       const backoff = this.channelBackoffUntil.get(provider) ?? 0;
-      if (backoff > now) continue;
+      if (backoff > now) {
+        skippedPreferred = true;
+        continue;
+      }
 
       const status = this.cachedChannelStatuses.find((c) => c.provider === provider);
       if (!status?.available) continue;
 
+      const backoffMs = Math.max(
+        CHANNEL_BACKOFF_MS,
+        RECOVERY_DELAYS_MS[Math.min(this.recoveryAttempt, RECOVERY_DELAYS_MS.length - 1)],
+      );
       try {
-        if (provider === 'antigravity') {
-          const res = await this.runAntigravityBroadcast(mode, digests);
-          if (res) {
-            this.channelBackoffUntil.delete('antigravity');
-            return res;
-          }
-        } else if (provider === 'codex') {
-          const res = await this.runCodexBroadcast(mode, digests);
-          if (res) {
-            this.channelBackoffUntil.delete('codex');
-            return res;
-          }
+        let res: {
+          provider: Provider;
+          modelLabel: string;
+          headline: string;
+          items: Array<{ id: string; summary: string }>;
+        } | null = null;
+
+        if (provider === 'codex') {
+          res = await withHardTimeout(
+            this.runCodexBroadcast(mode, digests),
+            20_000,
+            'Codex broadcast',
+          );
         } else if (provider === 'claude') {
-          const res = await this.runClaudeBroadcast(mode, digests);
-          if (res) {
-            this.channelBackoffUntil.delete('claude');
-            return res;
-          }
+          res = await withHardTimeout(
+            this.runClaudeBroadcast(mode, digests),
+            20_000,
+            'Claude broadcast',
+          );
         }
+
+        if (res) {
+          this.channelBackoffUntil.delete(provider);
+          return {
+            ...res,
+            degraded: skippedPreferred,
+          };
+        }
+        skippedPreferred = true;
+        this.channelBackoffUntil.set(provider, Date.now() + backoffMs);
       } catch {
-        this.channelBackoffUntil.set(provider, Date.now() + CHANNEL_BACKOFF_MS);
+        skippedPreferred = true;
+        this.channelBackoffUntil.set(provider, Date.now() + backoffMs);
       }
     }
 
+    this.recoveryAttempt += 1;
     return null;
   }
 
-  private getAgTranscriptPath(cascadeId: string): string {
-    return path.join(
-      this.opts.antigravityHome,
-      'brain',
-      cascadeId,
-      '.system_generated',
-      'logs',
-      'transcript.jsonl',
-    );
+  /**
+   * Prepare an isolated minimal CODEX_HOME inside broadcaster-sandbox so `codex exec`
+   * preserves user auth and custom `[model_providers.*]` endpoints while stripping all
+   * `mcp_servers`, `plugins`, and `notify` hooks (zero OS notifications, ~3s runtime).
+   */
+  private ensureMinimalCodexHome(): string {
+    try {
+      mkdirSync(this.minimalCodexHome, { recursive: true });
+      const srcAuth = path.join(this.opts.codexHome, 'auth.json');
+      const srcCfg = path.join(this.opts.codexHome, 'config.toml');
+      const authStat = existsSync(srcAuth) ? statSync(srcAuth) : null;
+      const cfgStat = existsSync(srcCfg) ? statSync(srcCfg) : null;
+      const sig = `${authStat?.mtimeMs ?? 0}:${authStat?.size ?? 0}|${cfgStat?.mtimeMs ?? 0}:${cfgStat?.size ?? 0}`;
+      if (sig === this.minimalCodexSyncSig) {
+        return this.minimalCodexHome;
+      }
+
+      const dstAuth = path.join(this.minimalCodexHome, 'auth.json');
+      if (authStat) {
+        copyFileSync(srcAuth, dstAuth);
+      } else if (existsSync(dstAuth)) {
+        const backoffMs = Math.max(
+        CHANNEL_BACKOFF_MS,
+        RECOVERY_DELAYS_MS[Math.min(this.recoveryAttempt, RECOVERY_DELAYS_MS.length - 1)],
+      );
+      try {
+          unlinkSync(dstAuth);
+        } catch {}
+      }
+
+      const headerLines: string[] = [
+        'approval_policy = "never"',
+        'windows_wsl_setup_acknowledged = true',
+      ];
+      const providerBlocks: string[] = [];
+      let hasWindowsSection = false;
+      if (cfgStat) {
+        const raw = readFileSync(srcCfg, 'utf8');
+        for (const key of ['model_provider', 'model', 'http_proxy', 'https_proxy', 'no_proxy']) {
+          const re = new RegExp(`^\\s*${key}\\s*=\\s*"([^"]*)"`, 'm');
+          const m = raw.match(re);
+          if (m) {
+            headerLines.push(`${key} = "${m[1]}"`);
+          }
+        }
+        let keepSection = false;
+        for (const line of raw.split(/\r?\n/)) {
+          const sec = line.match(/^\s*\[([^\]]+)\]\s*$/);
+          if (sec) {
+            const secName = sec[1].trim();
+            keepSection = secName.startsWith('model_providers.') || secName === 'windows';
+            if (secName === 'windows') hasWindowsSection = true;
+          }
+          if (keepSection) {
+            providerBlocks.push(line);
+          }
+        }
+      }
+      if (!hasWindowsSection && process.platform === 'win32') {
+        providerBlocks.push('[windows]', 'sandbox = "unelevated"');
+      }
+
+      const minimalToml =
+        headerLines.join('\n') +
+        (providerBlocks.length > 0 ? `\n\n${providerBlocks.join('\n')}\n` : '\n');
+      writeFileSync(path.join(this.minimalCodexHome, 'config.toml'), minimalToml, 'utf8');
+      this.minimalCodexSyncSig = sig;
+      return this.minimalCodexHome;
+    } catch {
+      return this.opts.codexHome;
+    }
   }
 
-  private waitForAgResponseAfterOffset(
-    transcriptPath: string,
-    startOffset: number,
-    timeoutMs = 15_000,
-  ): Promise<string> {
-    return new Promise<string>((resolve, reject) => {
-      let settled = false;
-      let watcher: FSWatcher | undefined;
-      let pollTimer: NodeJS.Timeout | undefined;
-      let timeoutTimer: NodeJS.Timeout | undefined;
+  private async tryDirectCodexHttpBroadcast(
+    prompt: string,
+    fastModel: CodexFastModel,
+  ): Promise<{ rawText: string; modelLabel: string } | null> {
+    const httpCfg = this.resolveDirectCodexHttpConfig();
+    if (!httpCfg) return null;
 
-      const finish = (err?: Error, content?: string) => {
-        if (settled) return;
-        settled = true;
-        if (watcher) {
-          try {
-            watcher.close();
-          } catch {}
-        }
-        if (pollTimer) clearInterval(pollTimer);
-        if (timeoutTimer) clearTimeout(timeoutTimer);
-        if (err) reject(err);
-        else resolve(content ?? '');
+    const endpoint = httpCfg.baseUrl.endsWith('/v1')
+      ? `${httpCfg.baseUrl}/responses`
+      : `${httpCfg.baseUrl}/v1/responses`;
+
+    const callOnce = async (modelId: string, effort: string): Promise<string> => {
+      const body: Record<string, unknown> = {
+        model: modelId,
+        input: prompt,
       };
-
-      const checkTail = () => {
-        if (settled) return;
-        try {
-          if (!existsSync(transcriptPath)) return;
-          const st = statSync(transcriptPath);
-          if (st.size <= startOffset) return;
-          const readLen = Math.min(st.size - startOffset, 131_072);
-          const readStart = st.size - readLen;
-          const fd = openSync(transcriptPath, 'r');
-          let chunk = '';
-          try {
-            const buf = Buffer.alloc(readLen);
-            readSync(fd, buf, 0, readLen, readStart);
-            chunk = buf.toString('utf8');
-          } finally {
-            closeSync(fd);
-          }
-
-          const lines = chunk.split('\n');
-          // Examine complete lines (all lines before the final newline)
-          const completeCount = chunk.endsWith('\n') ? lines.length : Math.max(0, lines.length - 1);
-          for (let i = completeCount - 1; i >= 0; i--) {
-            const line = lines[i]?.trim();
-            if (!line) continue;
-            try {
-              const rec = JSON.parse(line);
-              if (rec?.type === 'PLANNER_RESPONSE') {
-                const tools = Array.isArray(rec.tool_calls) ? rec.tool_calls : [];
-                if (rec.status === 'DONE' && tools.length === 0 && typeof rec.content === 'string' && rec.content.trim()) {
-                  finish(undefined, rec.content.trim());
-                  return;
-                }
-                if (rec.status === 'ERROR' || rec.status === 'FAILED') {
-                  finish(new Error('Antigravity broadcaster step failed'));
-                  return;
-                }
+      if (effort && effort !== 'none') {
+        body.reasoning = { effort };
+      }
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${httpCfg.apiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(14_000),
+      });
+      const text = await resp.text();
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}: ${text.slice(0, 240)}`);
+      }
+      const data = JSON.parse(text);
+      if (typeof data?.output_text === 'string' && data.output_text.trim()) {
+        return data.output_text.trim();
+      }
+      if (Array.isArray(data?.output)) {
+        const chunks: string[] = [];
+        for (const item of data.output) {
+          if (Array.isArray(item?.content)) {
+            for (const c of item.content) {
+              if (typeof c?.text === 'string' && c.text.trim()) {
+                chunks.push(c.text.trim());
               }
-            } catch {}
+            }
+          }
+        }
+        if (chunks.length > 0) return chunks.join('\n');
+      }
+      return '';
+    };
+
+    const primaryModel = fastModel.slug || httpCfg.defaultModel;
+    if (!primaryModel) return null;
+
+    try {
+      const rawText = await callOnce(primaryModel, fastModel.effort);
+      if (rawText) {
+        return { rawText, modelLabel: fastModel.label };
+      }
+    } catch (err) {
+      if (
+        httpCfg.defaultModel &&
+        httpCfg.defaultModel !== primaryModel &&
+        /model_not_found|not supported|does not exist/i.test((err as Error).message || '')
+      ) {
+        const backoffMs = Math.max(
+        CHANNEL_BACKOFF_MS,
+        RECOVERY_DELAYS_MS[Math.min(this.recoveryAttempt, RECOVERY_DELAYS_MS.length - 1)],
+      );
+      try {
+          const rawText = await callOnce(httpCfg.defaultModel, 'low');
+          if (rawText) {
+            return { rawText, modelLabel: `${httpCfg.defaultModel} (Low)` };
           }
         } catch {}
-      };
-
-      timeoutTimer = setTimeout(() => {
-        finish(new Error('Antigravity broadcaster response timeout'));
-      }, timeoutMs);
-
-      pollTimer = setInterval(checkTail, 130);
-      try {
-        const dir = path.dirname(transcriptPath);
-        if (existsSync(dir)) {
-          watcher = watch(dir, () => checkTail());
-          watcher.on('error', () => {});
-        }
-      } catch {}
-
-      checkTail();
-    });
-  }
-
-  private async createAntigravityBroadcasterSession(
-    creds: AntigravityCredentials,
-    initialPrompt: string,
-  ): Promise<{ cascadeId: string; responseText: string }> {
-    const runner = await getAgentApiRunner(this.opts.antigravityHome);
-    if (!runner) throw new Error('Antigravity agentapi unavailable');
-
-    const projectId = await resolveAntigravityProjectId(
-      this.sandboxDir,
-      this.opts.antigravityHome,
-      creds,
-    );
-
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    delete env.ANTIGRAVITY_SOURCE_METADATA;
-    delete env.ANTIGRAVITY_CONVERSATION_ID;
-    delete env.ANTIGRAVITY_TRAJECTORY_ID;
-    env.ANTIGRAVITY_LS_ADDRESS = creds.address;
-    env.ANTIGRAVITY_CSRF_TOKEN = creds.csrfToken;
-    if (projectId) env.ANTIGRAVITY_PROJECT_ID = projectId;
-
-    const args = [
-      ...runner.argsPrefix,
-      'new-conversation',
-      '--model=flash',
-      `--title=${BROADCASTER_SESSION_TITLE}`,
-      initialPrompt,
-    ];
-
-    const { stdout } = await execFileAsync(runner.exe, args, {
-      env,
-      cwd: this.sandboxDir,
-      shell: runner.shell,
-      windowsHide: true,
-      timeout: 18_000,
-    });
-
-    let cascadeId = '';
-    try {
-      const parsed = JSON.parse(stdout);
-      cascadeId =
-        parsed?.response?.newConversation?.conversationId ||
-        parsed?.newConversation?.conversationId ||
-        parsed?.conversationId ||
-        '';
-    } catch {
-      const m = stdout.match(/"conversationId":\s*"([^"]+)"/);
-      if (m) cascadeId = m[1];
-    }
-
-    if (!cascadeId) {
-      throw new Error('Failed to obtain broadcaster cascadeId');
-    }
-
-    this.registerHiddenNativeId(cascadeId);
-    this.agSession = { cascadeId, turns: 1, createdAt: Date.now() };
-    this.opts.store.setSetting('broadcaster_ag_session', JSON.stringify(this.agSession));
-
-    const transcriptPath = this.getAgTranscriptPath(cascadeId);
-    const responseText = await this.waitForAgResponseAfterOffset(transcriptPath, 0, 15_000);
-    return { cascadeId, responseText };
-  }
-
-  private async runAntigravityBroadcast(
-    mode: 'active' | 'recent_completed',
-    digests: SessionDigest[],
-  ): Promise<{
-    provider: Provider;
-    modelLabel: string;
-    headline: string;
-    items: Array<{ id: string; summary: string }>;
-  } | null> {
-    const runner = await getAgentApiRunner(this.opts.antigravityHome);
-    let creds = await resolveAntigravityCredentials(runner?.exe);
-    if (!creds) throw new Error('Antigravity credentials unavailable');
-
-    let fastModel = await pickAntigravityFastModel(creds);
-    if (!fastModel) {
-      invalidateAntigravityCredentialsCache();
-      creds = await resolveAntigravityCredentials(runner?.exe);
-      if (!creds) throw new Error('Antigravity credentials unavailable');
-      fastModel = await pickAntigravityFastModel(creds);
-    }
-    if (!fastModel) throw new Error('No Antigravity fast model available');
-
-    let responseText = '';
-    const existing = this.agSession;
-    const existingTranscript = existing ? this.getAgTranscriptPath(existing.cascadeId) : '';
-    const existingStatus =
-      existing && existsSync(existingTranscript)
-        ? getAntigravityTranscriptStatus(existingTranscript)
-        : null;
-
-    const canReuseExisting =
-      existing &&
-      existing.turns < MAX_AG_BROADCASTER_TURNS &&
-      existsSync(existingTranscript) &&
-      existingStatus?.state !== 'RUNNING' &&
-      existingStatus?.state !== 'WAITING_INPUT';
-
-    if (canReuseExisting && existing) {
-      const prompt = this.buildBroadcastPrompt(mode, digests, false);
-      const beforeOffset = statSync(existingTranscript).size;
-      const rpcRes = await sendAntigravityUserMessage(creds, existing.cascadeId, prompt, {
-        planModelOverride: fastModel.planModel,
-      });
-
-      if (rpcRes.ok) {
-        existing.turns += 1;
-        this.opts.store.setSetting('broadcaster_ag_session', JSON.stringify(existing));
-        responseText = await this.waitForAgResponseAfterOffset(
-          existingTranscript,
-          beforeOffset,
-          14_000,
-        );
-      } else {
-        // Rotate to a fresh broadcaster session if existing cascade is stale
-        this.agSession = null;
-        const freshPrompt = this.buildBroadcastPrompt(mode, digests, true);
-        const created = await this.createAntigravityBroadcasterSession(creds, freshPrompt);
-        responseText = created.responseText;
       }
-    } else {
-      const freshPrompt = this.buildBroadcastPrompt(mode, digests, true);
-      const created = await this.createAntigravityBroadcasterSession(creds, freshPrompt);
-      responseText = created.responseText;
     }
+    return null;
+  }
 
-    const parsed = this.parseModelJsonOutput(responseText);
-    if (!parsed) return null;
-    return {
-      provider: 'antigravity',
-      modelLabel: fastModel.label,
-      headline: parsed.headline,
-      items: parsed.items,
-    };
+  private async runCodexOnce(
+    prompt: string,
+    codexHomeDir: string,
+    modelSlug: string,
+    effort: string,
+  ): Promise<string> {
+    const resolved = this.resolveCliExecutable('codex');
+    if (!resolved) throw new Error('Codex CLI unavailable');
+
+    const outFile = path.join(this.sandboxDir, `codex-broadcast-${randomUUID()}.txt`);
+    const cliArgs: string[] = [
+      'exec',
+      '--ephemeral',
+      '--skip-git-repo-check',
+      '--ignore-rules',
+      '-s',
+      'read-only',
+      '-c',
+      `model_reasoning_effort="${effort}"`,
+    ];
+    if (modelSlug) {
+      cliArgs.push('-m', modelSlug);
+    }
+    cliArgs.push('-o', outFile, '-');
+
+    try {
+      const { stdout } = await runProcessWithTimeout({
+        command: resolved.command,
+        args: [...resolved.prefixArgs, ...cliArgs],
+        cwd: this.sandboxDir,
+        shell: false,
+        stdinText: prompt,
+        timeoutMs: 16_000,
+        timeoutLabel: 'Codex broadcaster timeout',
+        allowNonZeroWithOutput: () => existsSync(outFile),
+        env: {
+          ...process.env,
+          ...resolved.envPatch,
+          CODEX_HOME: codexHomeDir,
+        },
+      });
+      return existsSync(outFile) ? readFileSync(outFile, 'utf8') : stdout;
+    } finally {
+      const backoffMs = Math.max(
+        CHANNEL_BACKOFF_MS,
+        RECOVERY_DELAYS_MS[Math.min(this.recoveryAttempt, RECOVERY_DELAYS_MS.length - 1)],
+      );
+      try {
+        if (existsSync(outFile)) unlinkSync(outFile);
+      } catch {}
+    }
   }
 
   private async runCodexBroadcast(
@@ -1241,73 +1915,50 @@ ${modeRule}
     const fastModel = this.pickCodexFastModel();
     if (!fastModel) throw new Error('Codex fast model unavailable');
 
-    const prompt = this.buildBroadcastPrompt(mode, digests, false);
-    const outFile = path.join(this.sandboxDir, `codex-broadcast-${randomUUID()}.txt`);
-    const args: string[] = [
-      'exec',
-      '--ephemeral',
-      '--skip-git-repo-check',
-      '-s',
-      'read-only',
-      '-c',
-      `model_reasoning_effort="${fastModel.effort}"`,
-    ];
-    if (fastModel.slug) {
-      args.push('-m', fastModel.slug);
-    }
-    args.push('-o', outFile, '-');
+    const prompt = `${this.buildBroadcastSystemPrompt()}\n${this.buildBroadcastPrompt(mode, digests)}`;
 
+    // 1. Prefer pure in-process HTTP fetch (0 child processes, 0 console/window popups, ~1.8s)
+    const directHttp = await this.tryDirectCodexHttpBroadcast(prompt, fastModel);
+    if (directHttp) {
+      const parsedHttp = this.parseModelJsonOutput(directHttp.rawText);
+      if (parsedHttp) {
+        return {
+          provider: 'codex',
+          modelLabel: directHttp.modelLabel,
+          headline: parsedHttp.headline,
+          items: parsedHttp.items,
+        };
+      }
+    }
+
+    // 2. Fallback to direct native codex.exe (with CREATE_NO_WINDOW & unelevated sandbox)
+    const isolatedCodexHome = this.ensureMinimalCodexHome();
+    let rawText = '';
+    let effectiveLabel = fastModel.label;
     try {
-      const stdout = await new Promise<string>((resolve, reject) => {
-        const child = spawn('codex', args, {
-          cwd: this.sandboxDir,
-          shell: process.platform === 'win32',
-          windowsHide: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          env: {
-            ...process.env,
-            CODEX_HOME: this.opts.codexHome,
-          },
-        });
-        let out = '';
-        let err = '';
-        const timer = setTimeout(() => {
-          child.kill();
-          reject(new Error('Codex broadcaster timeout'));
-        }, 18_000);
-
-        child.stdout.on('data', (d) => (out += d.toString('utf8')));
-        child.stderr.on('data', (d) => (err += d.toString('utf8')));
-        child.on('error', (e) => {
-          clearTimeout(timer);
-          reject(e);
-        });
-        child.on('close', (code) => {
-          clearTimeout(timer);
-          if (code !== 0 && !existsSync(outFile) && !out.trim()) {
-            reject(new Error(err.trim() || `Codex exited with code ${code}`));
-            return;
-          }
-          resolve(out);
-        });
-        child.stdin.write(prompt);
-        child.stdin.end();
-      });
-
-      const rawText = existsSync(outFile) ? readFileSync(outFile, 'utf8') : stdout;
-      const parsed = this.parseModelJsonOutput(rawText);
-      if (!parsed) return null;
-      return {
-        provider: 'codex',
-        modelLabel: fastModel.label,
-        headline: parsed.headline,
-        items: parsed.items,
-      };
-    } finally {
-      try {
-        if (existsSync(outFile)) unlinkSync(outFile);
-      } catch {}
+      rawText = await this.runCodexOnce(
+        prompt,
+        isolatedCodexHome,
+        fastModel.slug,
+        fastModel.effort,
+      );
+    } catch (err) {
+      if (fastModel.slug && /model_not_found|not supported/i.test((err as Error).message || '')) {
+        rawText = await this.runCodexOnce(prompt, isolatedCodexHome, '', 'low');
+        effectiveLabel = 'Codex Default (Low)';
+      } else {
+        throw err;
+      }
     }
+
+    const parsed = this.parseModelJsonOutput(rawText);
+    if (!parsed) return null;
+    return {
+      provider: 'codex',
+      modelLabel: effectiveLabel,
+      headline: parsed.headline,
+      items: parsed.items,
+    };
   }
 
   private async runClaudeBroadcast(
@@ -1319,10 +1970,20 @@ ${modeRule}
     headline: string;
     items: Array<{ id: string; summary: string }>;
   } | null> {
-    const prompt = this.buildBroadcastPrompt(mode, digests, false);
-    const args = [
+    const resolved = this.resolveCliExecutable('claude');
+    if (!resolved) throw new Error('Claude CLI unavailable');
+
+    const sysPrompt = this.buildBroadcastSystemPrompt();
+    const userPrompt = this.buildBroadcastPrompt(mode, digests);
+    const cliArgs = [
       '-p',
+      '--safe-mode',
+      '--strict-mcp-config',
+      '--no-chrome',
+      '--disable-slash-commands',
       '--no-session-persistence',
+      '--system-prompt',
+      sysPrompt,
       '--model',
       'haiku',
       '--fallback-model',
@@ -1335,36 +1996,19 @@ ${modeRule}
       'json',
     ];
 
-    const stdout = await new Promise<string>((resolve, reject) => {
-      const child = spawn('claude', args, {
-        cwd: this.sandboxDir,
-        shell: process.platform === 'win32',
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      let out = '';
-      let err = '';
-      const timer = setTimeout(() => {
-        child.kill();
-        reject(new Error('Claude broadcaster timeout'));
-      }, 20_000);
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env, ...resolved.envPatch };
+    delete cleanEnv.CLAUDECODE;
+    delete cleanEnv.CLAUDE_CODE_ENTRYPOINT;
 
-      child.stdout.on('data', (d) => (out += d.toString('utf8')));
-      child.stderr.on('data', (d) => (err += d.toString('utf8')));
-      child.on('error', (e) => {
-        clearTimeout(timer);
-        reject(e);
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        if (code !== 0 && !out.trim()) {
-          reject(new Error(err.trim() || `Claude exited with code ${code}`));
-          return;
-        }
-        resolve(out);
-      });
-      child.stdin.write(prompt);
-      child.stdin.end();
+    const { stdout } = await runProcessWithTimeout({
+      command: resolved.command,
+      args: [...resolved.prefixArgs, ...cliArgs],
+      cwd: this.sandboxDir,
+      shell: false,
+      env: cleanEnv,
+      stdinText: userPrompt,
+      timeoutMs: 18_000,
+      timeoutLabel: 'Claude broadcaster timeout',
     });
 
     let resultText = stdout.trim();

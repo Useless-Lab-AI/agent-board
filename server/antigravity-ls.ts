@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,9 +17,12 @@ export interface AntigravityCredentials {
 
 let cachedCredentials: AntigravityCredentials | null = null;
 let lastCheckTime = 0;
+let lastNullCheckTime = 0;
+let lastCheckedScope = '';
 let envCredsInvalidated = false;
 let inflightPromise: Promise<AntigravityCredentials | null> | null = null;
 const CACHE_TTL_MS = 120_000;
+const NEGATIVE_CACHE_TTL_MS = 5_000;
 
 async function probeHttpPort(port: number, token: string): Promise<boolean> {
   const body = JSON.stringify({
@@ -42,6 +45,7 @@ async function probeHttpPort(port: number, token: string): Promise<boolean> {
           'Content-Length': Buffer.byteLength(body),
           'Connect-Protocol-Version': '1',
           'X-Codeium-Csrf-Token': token,
+          'x-antigravity-csrf-token': token,
         },
         timeout: 1500,
       },
@@ -60,15 +64,114 @@ async function probeHttpPort(port: number, token: string): Promise<boolean> {
   });
 }
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
+  }
+}
+
+async function discoverFromDaemonFiles(
+  antigravityHome?: string,
+): Promise<AntigravityCredentials | null> {
+  const isIsolatedTest = Boolean(process.env.AGENT_BOARD_ANTIGRAVITY_HOME);
+  const rawHomes = isIsolatedTest
+    ? [process.env.AGENT_BOARD_ANTIGRAVITY_HOME!]
+    : [
+        antigravityHome,
+        process.env.ANTIGRAVITY_APP_DATA_DIR,
+        path.join(os.homedir(), '.gemini', 'antigravity'),
+      ];
+
+  const seenDirs = new Set<string>();
+  const dirs: string[] = [];
+  for (const h of rawHomes) {
+    if (typeof h !== 'string' || !h.trim()) continue;
+    const daemonDir = path.join(path.resolve(h.trim()), 'daemon');
+    const key = process.platform === 'win32' ? daemonDir.toLowerCase() : daemonDir;
+    if (!seenDirs.has(key)) {
+      seenDirs.add(key);
+      dirs.push(daemonDir);
+    }
+  }
+
+  interface DaemonEntry {
+    httpPort: number;
+    csrfToken: string;
+    mtimeMs: number;
+    alive: boolean;
+  }
+  const entries: DaemonEntry[] = [];
+  for (const dir of dirs) {
+    try {
+      if (!existsSync(dir)) continue;
+      for (const name of readdirSync(dir)) {
+        if (!name.endsWith('.json')) continue;
+        const fullPath = path.join(dir, name);
+        try {
+          const st = statSync(fullPath);
+          if (!st.isFile() || st.size <= 0 || st.size > 16_384) continue;
+          const parsed = JSON.parse(readFileSync(fullPath, 'utf8'));
+          const httpPort = Number(parsed?.httpPort ?? parsed?.port ?? 0);
+          const csrfToken = typeof parsed?.csrfToken === 'string' ? parsed.csrfToken.trim() : '';
+          if (!Number.isInteger(httpPort) || httpPort <= 0 || httpPort > 65535 || !csrfToken) {
+            continue;
+          }
+          const pid = Number(parsed?.pid ?? 0);
+          const alive = !Number.isInteger(pid) || pid <= 0 ? true : isPidAlive(pid);
+          entries.push({ httpPort, csrfToken, mtimeMs: st.mtimeMs, alive });
+        } catch {}
+      }
+    } catch {}
+  }
+
+  if (entries.length === 0) return null;
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const ordered = [
+    ...entries.filter((e) => e.alive),
+    ...entries.filter((e) => !e.alive).slice(0, 2),
+  ];
+
+  const probed = new Set<string>();
+  for (const entry of ordered) {
+    const key = `${entry.httpPort}:${entry.csrfToken}`;
+    if (probed.has(key)) continue;
+    probed.add(key);
+    if (await probeHttpPort(entry.httpPort, entry.csrfToken)) {
+      return { address: `localhost:${entry.httpPort}`, csrfToken: entry.csrfToken };
+    }
+  }
+  return null;
+}
+
 async function discoverCredentialsInternal(
   runnerExe?: string,
+  antigravityHome?: string,
 ): Promise<AntigravityCredentials | null> {
   const now = Date.now();
 
+  // 0. Antigravity 2.39+ writes daemon/hub_<port>.json with { pid, httpPort, csrfToken }
+  const fromDaemon = await discoverFromDaemonFiles(antigravityHome);
+  if (fromDaemon) {
+    cachedCredentials = fromDaemon;
+    lastCheckTime = Date.now();
+    lastNullCheckTime = 0;
+    return cachedCredentials;
+  }
+
+  if (process.env.AGENT_BOARD_ANTIGRAVITY_HOME) {
+    lastNullCheckTime = Date.now();
+    return null;
+  }
+
   try {
     if (process.platform === 'win32') {
-      let pid = '';
-      let token = '';
+      const candidates: Array<{ pid: string; token: string }> = [];
+      let psEnumerated = false;
 
       // Try PowerShell CimInstance first (fast & supported on modern Windows 11 where wmic is deprecated)
       try {
@@ -78,6 +181,7 @@ async function discoverCredentialsInternal(
           ['-NoProfile', '-NonInteractive', '-Command', psCmd],
           { timeout: 8000, windowsHide: true },
         );
+        psEnumerated = true;
         for (const rawLine of psOut.split(/\r?\n/)) {
           const line = rawLine.trim();
           if (!line) continue;
@@ -86,17 +190,15 @@ async function discoverCredentialsInternal(
           const candidatePid = line.slice(0, sepIdx).trim();
           const cmdLine = line.slice(sepIdx + 1);
           const tokenMatch = cmdLine.match(/--csrf_token(?:=|\s+)([^\s\r\n"']+)/i);
-          if (candidatePid && tokenMatch) {
-            pid = candidatePid;
-            token = tokenMatch[1];
-            break;
+          if (candidatePid && tokenMatch && !candidates.some((c) => c.pid === candidatePid)) {
+            candidates.push({ pid: candidatePid, token: tokenMatch[1] });
           }
         }
       } catch {
         // Fallback to wmic on older Windows environments
       }
 
-      if (!pid || !token) {
+      if (!psEnumerated && candidates.length === 0) {
         try {
           const { stdout: wmicOut } = await execFileAsync(
             'wmic',
@@ -110,86 +212,104 @@ async function discoverCredentialsInternal(
             ],
             { timeout: 8000, windowsHide: true },
           );
-          const pidMatch = wmicOut.match(/ProcessId=(\d+)/i);
-          const tokenMatch = wmicOut.match(/--csrf_token(?:=|\s+)([^\s\r\n"']+)/i);
-          if (pidMatch && tokenMatch) {
-            pid = pidMatch[1];
-            token = tokenMatch[1];
+          for (const block of wmicOut.split(/\r?\n\s*\r?\n/)) {
+            const pidMatch = block.match(/ProcessId=(\d+)/i);
+            const tokenMatch = block.match(/--csrf_token(?:=|\s+)([^\s\r\n"']+)/i);
+            if (pidMatch && tokenMatch && !candidates.some((c) => c.pid === pidMatch[1])) {
+              candidates.push({ pid: pidMatch[1], token: tokenMatch[1] });
+            }
           }
         } catch {}
       }
 
-      if (pid && token) {
+      if (candidates.length > 0) {
         const { stdout: netstatOut } = await execFileAsync('netstat', ['-ano'], {
           timeout: 5000,
           windowsHide: true,
         });
 
-        const portRegex = new RegExp(
-          `TCP\\s+127\\.0\\.0\\.1:(\\d+)\\s+0\\.0\\.0\\.0:0\\s+LISTENING\\s+${pid}\\b`,
-          'g',
-        );
-        const ports: number[] = [];
-        let m: RegExpExecArray | null;
-        while ((m = portRegex.exec(netstatOut)) !== null) {
-          const p = Number(m[1]);
-          if (!ports.includes(p)) ports.push(p);
-        }
+        // Prefer newer / active LanguageServer instances by probing HTTP Connect on each candidate
+        for (const { pid, token } of candidates) {
+          const portRegex = new RegExp(
+            `TCP\\s+127\\.0\\.0\\.1:(\\d+)\\s+0\\.0\\.0\\.0:0\\s+LISTENING\\s+${pid}\\b`,
+            'g',
+          );
+          const ports: number[] = [];
+          let m: RegExpExecArray | null;
+          while ((m = portRegex.exec(netstatOut)) !== null) {
+            const p = Number(m[1]);
+            if (!ports.includes(p)) ports.push(p);
+          }
 
-        // Sort ports descending (HTTP/gRPC Connect port is typically the higher port)
-        ports.sort((a, b) => b - a);
+          // Sort ports descending (HTTP/gRPC Connect port is typically the higher port)
+          ports.sort((a, b) => b - a);
 
-        // 1. Probe HTTP Connect endpoint directly (fast & reliable across all callers)
-        for (const port of ports) {
-          if (await probeHttpPort(port, token)) {
-            cachedCredentials = { address: `localhost:${port}`, csrfToken: token };
-            lastCheckTime = Date.now();
-            return cachedCredentials;
+          // 1. Probe HTTP Connect endpoint directly (fast & reliable across all callers)
+          for (const port of ports) {
+            if (await probeHttpPort(port, token)) {
+              cachedCredentials = { address: `localhost:${port}`, csrfToken: token };
+              lastCheckTime = Date.now();
+              return cachedCredentials;
+            }
           }
         }
 
         // 2. Fallback to CLI probe if runnerExe is provided
-        for (const port of ports) {
-          const testAddr = `localhost:${port}`;
-          if (!runnerExe) {
-            cachedCredentials = { address: testAddr, csrfToken: token };
-            lastCheckTime = now;
-            return cachedCredentials;
+        for (const { pid, token } of candidates) {
+          const portRegex = new RegExp(
+            `TCP\\s+127\\.0\\.0\\.1:(\\d+)\\s+0\\.0\\.0\\.0:0\\s+LISTENING\\s+${pid}\\b`,
+            'g',
+          );
+          const ports: number[] = [];
+          let m: RegExpExecArray | null;
+          while ((m = portRegex.exec(netstatOut)) !== null) {
+            const p = Number(m[1]);
+            if (!ports.includes(p)) ports.push(p);
           }
+          ports.sort((a, b) => b - a);
 
-          try {
-            const { stdout: testOut } = await execFileAsync(
-              runnerExe,
-              ['agentapi', 'get-conversation-metadata', 'probe-test'],
-              {
-                timeout: 2000,
-                windowsHide: true,
-                env: {
-                  ...process.env,
-                  ANTIGRAVITY_LS_ADDRESS: testAddr,
-                  ANTIGRAVITY_CSRF_TOKEN: token,
-                },
-              },
-            );
-
-            if (
-              testOut.includes('conversationMetadata') ||
-              testOut.includes('NotFound') ||
-              testOut.includes('not found') ||
-              testOut.includes('PermissionDenied') ||
-              testOut.includes('InvalidArgument') ||
-              testOut.includes('response')
-            ) {
+          for (const port of ports) {
+            const testAddr = `localhost:${port}`;
+            if (!runnerExe) {
               cachedCredentials = { address: testAddr, csrfToken: token };
-              lastCheckTime = Date.now();
+              lastCheckTime = now;
               return cachedCredentials;
             }
-          } catch (e: any) {
-            const out = String(e?.stdout ?? '');
-            if (out && !out.includes('Unavailable') && !out.includes('EOF')) {
-              cachedCredentials = { address: testAddr, csrfToken: token };
-              lastCheckTime = Date.now();
-              return cachedCredentials;
+
+            try {
+              const { stdout: testOut } = await execFileAsync(
+                runnerExe,
+                ['agentapi', 'get-conversation-metadata', 'probe-test'],
+                {
+                  timeout: 2000,
+                  windowsHide: true,
+                  env: {
+                    ...process.env,
+                    ANTIGRAVITY_LS_ADDRESS: testAddr,
+                    ANTIGRAVITY_CSRF_TOKEN: token,
+                  },
+                },
+              );
+
+              if (
+                testOut.includes('conversationMetadata') ||
+                testOut.includes('NotFound') ||
+                testOut.includes('not found') ||
+                testOut.includes('PermissionDenied') ||
+                testOut.includes('InvalidArgument') ||
+                testOut.includes('response')
+              ) {
+                cachedCredentials = { address: testAddr, csrfToken: token };
+                lastCheckTime = Date.now();
+                return cachedCredentials;
+              }
+            } catch (e: any) {
+              const out = String(e?.stdout ?? '');
+              if (out && !out.includes('Unavailable') && !out.includes('EOF')) {
+                cachedCredentials = { address: testAddr, csrfToken: token };
+                lastCheckTime = Date.now();
+                return cachedCredentials;
+              }
             }
           }
         }
@@ -242,22 +362,40 @@ async function discoverCredentialsInternal(
     // Discovery failed or unsupported environment
   }
 
+  lastNullCheckTime = Date.now();
   return null;
 }
 
 export async function resolveAntigravityCredentials(
   runnerExe?: string,
+  antigravityHome?: string,
 ): Promise<AntigravityCredentials | null> {
+  const scope = `${process.env.AGENT_BOARD_ANTIGRAVITY_HOME ?? ''}|${antigravityHome ?? ''}`;
+  if (scope !== lastCheckedScope) {
+    cachedCredentials = null;
+    lastCheckTime = 0;
+    lastNullCheckTime = 0;
+    lastCheckedScope = scope;
+  }
+
   // 1. Check cached credentials first
   const now = Date.now();
   if (cachedCredentials && now - lastCheckTime < CACHE_TTL_MS) {
     return cachedCredentials;
+  }
+  if (
+    !cachedCredentials &&
+    lastNullCheckTime > 0 &&
+    now - lastNullCheckTime < NEGATIVE_CACHE_TTL_MS
+  ) {
+    return null;
   }
 
   // 2. If explicit environment variables already set (e.g. running inside Antigravity terminal),
   // probe the HTTP endpoint once to ensure the port/token are not stale after a client restart.
   if (
     !envCredsInvalidated &&
+    !process.env.AGENT_BOARD_ANTIGRAVITY_HOME &&
     process.env.ANTIGRAVITY_LS_ADDRESS &&
     process.env.ANTIGRAVITY_CSRF_TOKEN
   ) {
@@ -269,6 +407,7 @@ export async function resolveAntigravityCredentials(
         csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN,
       };
       lastCheckTime = Date.now();
+      lastNullCheckTime = 0;
       return cachedCredentials;
     }
     envCredsInvalidated = true;
@@ -276,7 +415,7 @@ export async function resolveAntigravityCredentials(
 
   // 3. Deduplicate concurrent discovery calls
   if (!inflightPromise) {
-    inflightPromise = discoverCredentialsInternal(runnerExe).finally(() => {
+    inflightPromise = discoverCredentialsInternal(runnerExe, antigravityHome).finally(() => {
       inflightPromise = null;
     });
   }
@@ -286,6 +425,7 @@ export async function resolveAntigravityCredentials(
 export function invalidateAntigravityCredentialsCache(): void {
   cachedCredentials = null;
   lastCheckTime = 0;
+  lastNullCheckTime = 0;
   envCredsInvalidated = true;
 }
 
@@ -355,6 +495,7 @@ async function callLanguageServerRpc(
           'Content-Length': Buffer.byteLength(body),
           'Connect-Protocol-Version': '1',
           'X-Codeium-Csrf-Token': creds.csrfToken,
+          'x-antigravity-csrf-token': creds.csrfToken,
         },
         timeout: 2500,
       },
@@ -363,6 +504,12 @@ async function callLanguageServerRpc(
         res.on('data', (c) => (buf += c));
         res.on('end', () => {
           if (res.statusCode !== 200) {
+            if (
+              (res.statusCode === 401 || res.statusCode === 403) &&
+              cachedCredentials?.address === creds.address
+            ) {
+              invalidateAntigravityCredentialsCache();
+            }
             resolve(null);
             return;
           }
@@ -374,8 +521,16 @@ async function callLanguageServerRpc(
         });
       },
     );
-    req.on('error', () => resolve(null));
+    req.on('error', () => {
+      if (cachedCredentials?.address === creds.address) {
+        invalidateAntigravityCredentialsCache();
+      }
+      resolve(null);
+    });
     req.on('timeout', () => {
+      if (cachedCredentials?.address === creds.address) {
+        invalidateAntigravityCredentialsCache();
+      }
       req.destroy();
       resolve(null);
     });
@@ -432,21 +587,33 @@ export async function pickAntigravityFastModel(
     if (!label && !modelId) continue;
 
     // Family priority:
-    // 1. Gemini Flash / Flash-Lite (top preference, version-sorted dynamically)
-    // 2. Other Fast-tagged or Haiku / Mini / Lite models
-    // 3. Sonnet / Argon / remaining models
+    // 1. Gemini Flash / Flash-Lite / Hydrogen (top preference, version-sorted dynamically)
+    // 2. Other Fast-tagged or Haiku / Mini / Lite / Carbon models
+    // 3. Neon / Sonnet / remaining Gemini models
+    // 5. Multi-agent Orchestrator profiles (avoid for lightweight text digest)
     let familyTier = 4;
-    if (combined.includes('gemini') && (combined.includes('flash') || combined.includes('lite'))) {
+    if (combined.includes('orchestrator')) {
+      familyTier = 5;
+    } else if (
+      combined.includes('gemini') &&
+      (combined.includes('flash') || combined.includes('lite') || combined.includes('hydrogen'))
+    ) {
       familyTier = 1;
     } else if (
       tagTitle === 'fast' ||
       combined.includes('flash') ||
       combined.includes('haiku') ||
       combined.includes('lite') ||
-      combined.includes('mini')
+      combined.includes('mini') ||
+      combined.includes('hydrogen') ||
+      combined.includes('carbon')
     ) {
       familyTier = 2;
-    } else if (combined.includes('sonnet') || combined.includes('gemini')) {
+    } else if (
+      combined.includes('neon') ||
+      combined.includes('sonnet') ||
+      combined.includes('gemini')
+    ) {
       familyTier = 3;
     }
 
@@ -458,6 +625,8 @@ export async function pickAntigravityFastModel(
       effortRank = 1;
     } else if (/\(medium\)|-medium\b/i.test(combined)) {
       effortRank = 3;
+    } else if (/\(xhigh\)|-xhigh\b/i.test(combined)) {
+      effortRank = 5;
     } else if (/\(high\)|-high\b/i.test(combined)) {
       effortRank = 4;
     }
@@ -524,6 +693,8 @@ export async function resolveCascadeConfigForMessage(
         planModel = pc.requestedModel.model;
       } else if (isValidModelEnum(item.chatModel?.model)) {
         planModel = item.chatModel.model;
+      } else if (isValidModelEnum(item.chatModel?.customMetadata?.model_enum)) {
+        planModel = item.chatModel.customMetadata.model_enum;
       }
     }
     const policy = pc?.toolConfig?.runCommand?.autoCommandConfig?.autoExecutionPolicy;
@@ -572,9 +743,9 @@ export async function resolveCascadeConfigForMessage(
     }
   }
 
-  // 3. Ultimate fallback to Gemini 4 Argon (High)
+  // 3. Ultimate fallback to Gemini 4 Neon (High)
   if (!planModel) {
-    planModel = 'MODEL_PLACEHOLDER_M418';
+    planModel = 'MODEL_PLACEHOLDER_M532';
   }
 
   return {
@@ -659,6 +830,7 @@ export async function sendAntigravityUserMessage(
           'Content-Length': Buffer.byteLength(body),
           'Connect-Protocol-Version': '1',
           'X-Codeium-Csrf-Token': creds.csrfToken,
+          'x-antigravity-csrf-token': creds.csrfToken,
         },
         timeout: 20000,
       },
@@ -669,6 +841,12 @@ export async function sendAntigravityUserMessage(
           if (res.statusCode === 200) {
             resolve({ ok: true, statusCode: 200 });
             return;
+          }
+          if (
+            (res.statusCode === 401 || res.statusCode === 403) &&
+            cachedCredentials?.address === creds.address
+          ) {
+            invalidateAntigravityCredentialsCache();
           }
           let errMsg = buf.trim();
           try {
@@ -685,9 +863,15 @@ export async function sendAntigravityUserMessage(
       },
     );
     req.on('error', (err) => {
+      if (cachedCredentials?.address === creds.address) {
+        invalidateAntigravityCredentialsCache();
+      }
       resolve({ ok: false, error: err.message || 'connection error' });
     });
     req.on('timeout', () => {
+      if (cachedCredentials?.address === creds.address) {
+        invalidateAntigravityCredentialsCache();
+      }
       req.destroy();
       resolve({ ok: false, error: 'timeout' });
     });
@@ -837,6 +1021,7 @@ export async function submitAntigravityAskQuestion(
           'Content-Length': Buffer.byteLength(body),
           'Connect-Protocol-Version': '1',
           'X-Codeium-Csrf-Token': creds.csrfToken,
+          'x-antigravity-csrf-token': creds.csrfToken,
         },
         timeout: 15000,
       },
@@ -847,6 +1032,12 @@ export async function submitAntigravityAskQuestion(
           if (res.statusCode === 200) {
             resolve({ ok: true, statusCode: 200 });
             return;
+          }
+          if (
+            (res.statusCode === 401 || res.statusCode === 403) &&
+            cachedCredentials?.address === creds.address
+          ) {
+            invalidateAntigravityCredentialsCache();
           }
           let errMsg = buf.trim();
           try {
@@ -863,9 +1054,15 @@ export async function submitAntigravityAskQuestion(
       },
     );
     req.on('error', (err) => {
+      if (cachedCredentials?.address === creds.address) {
+        invalidateAntigravityCredentialsCache();
+      }
       resolve({ ok: false, error: err.message || 'connection error' });
     });
     req.on('timeout', () => {
+      if (cachedCredentials?.address === creds.address) {
+        invalidateAntigravityCredentialsCache();
+      }
       req.destroy();
       resolve({ ok: false, error: 'timeout' });
     });
@@ -1030,4 +1227,202 @@ export async function resolveAntigravityProjectId(
     return 'outside-of-project';
   }
   return null;
+}
+
+async function callConversationServiceRpc(
+  creds: AntigravityCredentials,
+  method: string,
+  payload: Record<string, unknown>,
+  timeoutMs = 12_000,
+): Promise<{ ok: boolean; statusCode?: number; data?: any; error?: string }> {
+  const [host, portStr] = creds.address.split(':');
+  const port = Number(portStr);
+  if (!host || !port) {
+    return { ok: false, error: `Invalid LanguageServer address: ${creds.address}` };
+  }
+
+  const body = JSON.stringify(payload);
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: host === 'localhost' ? '127.0.0.1' : host,
+        port,
+        path: `/product.v1.ConversationService/${method}`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+          'Connect-Protocol-Version': '1',
+          'X-Codeium-Csrf-Token': creds.csrfToken,
+          'x-antigravity-csrf-token': creds.csrfToken,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        let buf = '';
+        res.on('data', (c) => (buf += c));
+        res.on('end', () => {
+          if (res.statusCode === 200) {
+            try {
+              resolve({ ok: true, statusCode: 200, data: buf ? JSON.parse(buf) : {} });
+            } catch {
+              resolve({ ok: true, statusCode: 200, data: {} });
+            }
+            return;
+          }
+          if (
+            (res.statusCode === 401 || res.statusCode === 403) &&
+            cachedCredentials?.address === creds.address
+          ) {
+            invalidateAntigravityCredentialsCache();
+          }
+          resolve({
+            ok: false,
+            statusCode: res.statusCode,
+            error: buf.trim() || `HTTP ${res.statusCode}`,
+          });
+        });
+      },
+    );
+    req.on('error', (err) => {
+      if (cachedCredentials?.address === creds.address) {
+        invalidateAntigravityCredentialsCache();
+      }
+      resolve({ ok: false, error: err.message || 'connection error' });
+    });
+    req.on('timeout', () => {
+      if (cachedCredentials?.address === creds.address) {
+        invalidateAntigravityCredentialsCache();
+      }
+      req.destroy();
+      resolve({ ok: false, error: 'timeout' });
+    });
+    req.write(body);
+    req.end();
+  });
+}
+
+export async function createAntigravityConversationRpc(
+  creds: AntigravityCredentials,
+  opts: {
+    title: string;
+    prompt: string;
+    model?: string;
+    projectId?: string | null;
+    tags?: string[];
+  },
+): Promise<string | null> {
+  const res = await callConversationServiceRpc(creds, 'CreateConversation', {
+    title: opts.title,
+    model: opts.model || 'flash_lite',
+    tags: opts.tags ?? ['agent-board-broadcaster'],
+    ...(opts.projectId ? { projectId: opts.projectId } : {}),
+    prompt: [{ text: opts.prompt }],
+  });
+  if (!res.ok) return null;
+  const id = res.data?.conversation?.id;
+  return typeof id === 'string' && id.trim() ? id.trim() : null;
+}
+
+export async function archiveAntigravityConversationRpc(
+  creds: AntigravityCredentials,
+  conversationId: string,
+): Promise<boolean> {
+  if (!conversationId) return false;
+  const res = await callConversationServiceRpc(
+    creds,
+    'UpdateConversation',
+    {
+      conversationId,
+      annotations: { archived: true },
+    },
+    4000,
+  );
+  return res.ok;
+}
+
+export async function resolveAntigravityNewSessionModel(
+  creds: AntigravityCredentials | null,
+  requestedModel?: string,
+): Promise<string> {
+  const raw = (requestedModel || '').trim();
+  const lower = raw.toLowerCase();
+  if (lower === 'flash' || lower === 'pro' || lower === 'flash_lite') {
+    return lower;
+  }
+
+  const stripEffort = (s: string) =>
+    s.replace(/\s*\((XHigh|High|Medium|Low|Minimal|None)\)\s*$/i, '').trim().toLowerCase();
+
+  if (creds && raw) {
+    try {
+      const statusRes = await callLanguageServerRpc(creds, 'GetUserStatus');
+      const modelData = statusRes?.userStatus?.cascadeModelConfigData;
+      const configs: any[] = Array.isArray(modelData?.clientModelConfigs)
+        ? modelData.clientModelConfigs
+        : [];
+      if (configs.length > 0) {
+        // 1. Exact modelId or full label match
+        const exact = configs.find(
+          (c) =>
+            (typeof c?.modelId === 'string' && c.modelId.trim().toLowerCase() === lower) ||
+            (typeof c?.label === 'string' && c.label.trim().toLowerCase() === lower),
+        );
+        if (typeof exact?.modelId === 'string' && exact.modelId.trim()) {
+          return exact.modelId.trim();
+        }
+
+        // 2. Base family match (e.g. "Gemini 4 Carbon" -> "gemini-4-carbon-high")
+        const targetBase = stripEffort(raw);
+        const familyMatches = configs.filter(
+          (c) =>
+            typeof c?.modelId === 'string' &&
+            c.modelId.trim() &&
+            typeof c?.label === 'string' &&
+            stripEffort(c.label) === targetBase,
+        );
+        if (familyMatches.length > 0) {
+          const withQuota = familyMatches.filter((c) => {
+            const rem = c?.quotaInfo?.remainingFraction;
+            return typeof rem !== 'number' || rem > 0.005;
+          });
+          const pool = withQuota.length > 0 ? withQuota : familyMatches;
+          const highMatch = pool.find((c) => /\(high\)\s*$/i.test(String(c.label)));
+          if (highMatch) return highMatch.modelId.trim();
+          const medMatch = pool.find((c) => /\(medium\)\s*$/i.test(String(c.label)));
+          if (medMatch) return medMatch.modelId.trim();
+          return pool[0].modelId.trim();
+        }
+      }
+    } catch {}
+  }
+
+  if (lower.includes('lite') || lower.includes('haiku')) {
+    return 'flash_lite';
+  }
+  if (
+    lower.includes('pro') ||
+    lower.includes('opus') ||
+    lower.includes('neon') ||
+    lower.includes('carbon') ||
+    lower.includes('argon') ||
+    lower.includes('orchestrator')
+  ) {
+    return 'pro';
+  }
+  return 'flash';
+}
+
+export async function deleteAntigravityConversationRpc(
+  creds: AntigravityCredentials,
+  conversationId: string,
+): Promise<boolean> {
+  if (!conversationId) return false;
+  const res = await callConversationServiceRpc(
+    creds,
+    'DeleteConversation',
+    { conversationId },
+    4000,
+  );
+  return res.ok;
 }

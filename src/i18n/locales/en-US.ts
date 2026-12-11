@@ -343,7 +343,7 @@ export const enUS: Translations = {
     generatingHint: 'Summarizing latest progress…',
     channelMenuTitle: 'Broadcast Model Channel',
     channelAuto: 'Auto Select (Recommended)',
-    channelAutoDesc: 'Fallback order: Antigravity Flash ➔ Codex ➔ Claude (Low effort)',
+    channelAutoDesc: 'Fallback order: Codex ➔ Claude silent headless (no OS popups)',
     channelUnavailable: 'Unavailable',
     refreshNow: 'Refresh Broadcast Now',
     pauseBtn: 'Pause AI Broadcast',

@@ -344,7 +344,7 @@ export const zhCN: Translations = {
     generatingHint: '正在整理最新任务进展…',
     channelMenuTitle: '实况播报模型通道',
     channelAuto: '自动优选（推荐）',
-    channelAutoDesc: 'Antigravity Flash ➔ Codex ➔ Claude 低推理档自动回退',
+    channelAutoDesc: 'Codex ➔ Claude 极速静默通道自动回退（无系统弹窗）',
     channelUnavailable: '未检测到可用通道',
     refreshNow: '立即刷新播报',
     pauseBtn: '暂停 AI 播报',

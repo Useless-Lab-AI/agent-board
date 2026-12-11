@@ -26,19 +26,31 @@ export interface ApiRunner {
   shell?: boolean;
 }
 
-let cachedRunner: ApiRunner | null | undefined = undefined;
+let cachedRunner: ApiRunner | undefined = undefined;
+let cachedRunnerHome = '';
+let cachedRunnerTestMode = false;
 
 export async function getAgentApiRunner(antigravityHome: string): Promise<ApiRunner | null> {
-  if (cachedRunner !== undefined) return cachedRunner;
+  const isTestEnv = Boolean(process.env.AGENT_BOARD_ANTIGRAVITY_HOME);
+  if (
+    cachedRunner &&
+    cachedRunnerHome === antigravityHome &&
+    cachedRunnerTestMode === isTestEnv &&
+    existsSync(cachedRunner.exe)
+  ) {
+    return cachedRunner;
+  }
+  cachedRunner = undefined;
 
   // In test environment with isolated custom AGENT_BOARD_ANTIGRAVITY_HOME
-  if (process.env.AGENT_BOARD_ANTIGRAVITY_HOME) {
+  if (isTestEnv) {
     const batPath = path.join(antigravityHome, 'bin', 'agentapi.bat');
     if (existsSync(batPath)) {
       cachedRunner = { exe: batPath, argsPrefix: [], shell: true };
+      cachedRunnerHome = antigravityHome;
+      cachedRunnerTestMode = true;
       return cachedRunner;
     }
-    cachedRunner = null;
     return null;
   }
 
@@ -50,6 +62,8 @@ export async function getAgentApiRunner(antigravityHome: string): Promise<ApiRun
       const match = content.match(/"([^"]+language_server\.exe)"/i);
       if (match && existsSync(match[1])) {
         cachedRunner = { exe: match[1], argsPrefix: ['agentapi'] };
+        cachedRunnerHome = antigravityHome;
+        cachedRunnerTestMode = false;
         return cachedRunner;
       }
     }
@@ -70,6 +84,8 @@ export async function getAgentApiRunner(antigravityHome: string): Promise<ApiRun
     );
     if (existsSync(defaultExe)) {
       cachedRunner = { exe: defaultExe, argsPrefix: ['agentapi'] };
+      cachedRunnerHome = antigravityHome;
+      cachedRunnerTestMode = false;
       return cachedRunner;
     }
   }
@@ -77,10 +93,11 @@ export async function getAgentApiRunner(antigravityHome: string): Promise<ApiRun
   // 3. Fallback to executing agentapi.bat directly with shell
   if (existsSync(batPath)) {
     cachedRunner = { exe: batPath, argsPrefix: [], shell: true };
+    cachedRunnerHome = antigravityHome;
+    cachedRunnerTestMode = false;
     return cachedRunner;
   }
 
-  cachedRunner = null;
   return null;
 }
 
@@ -152,7 +169,7 @@ export class AntigravityClient implements LiveClient {
     }
 
     const isTestEnv = !!process.env.AGENT_BOARD_ANTIGRAVITY_HOME;
-    const creds = !isTestEnv ? await resolveAntigravityCredentials(runner?.exe) : null;
+    const creds = !isTestEnv ? await resolveAntigravityCredentials(runner?.exe, this.antigravityHome) : null;
     const hasServer = isTestEnv ? !!runner : !!creds;
 
     if (exec.state === 'WAITING_INPUT') {
@@ -245,7 +262,7 @@ export class AntigravityClient implements LiveClient {
     // In real Antigravity environment, send via LanguageServerService/SendUserCascadeMessage
     // so the message is recorded as USER_INPUT (user chat bubble) instead of SYSTEM_MESSAGE ("Message from System").
     if (!isTestEnv) {
-      let creds = await resolveAntigravityCredentials(runner?.exe);
+      let creds = await resolveAntigravityCredentials(runner?.exe, this.antigravityHome);
       if (!creds) {
         throw new Error('未检测到 Antigravity 运行中的语言服务，请确保 Antigravity 原客户端正在运行');
       }
@@ -263,7 +280,7 @@ export class AntigravityClient implements LiveClient {
           rpcRes.statusCode === 403)
       ) {
         invalidateAntigravityCredentialsCache();
-        const freshCreds = await resolveAntigravityCredentials(runner?.exe);
+        const freshCreds = await resolveAntigravityCredentials(runner?.exe, this.antigravityHome);
         if (freshCreds) {
           creds = freshCreds;
           rpcRes = await sendAntigravityUserMessage(creds, this.session.nativeId, text);
@@ -472,7 +489,7 @@ export class AntigravityClient implements LiveClient {
     const isTestEnv = !!process.env.AGENT_BOARD_ANTIGRAVITY_HOME;
     if (!isTestEnv) {
       const runner = await getAgentApiRunner(this.antigravityHome);
-      let creds = await resolveAntigravityCredentials(runner?.exe);
+      let creds = await resolveAntigravityCredentials(runner?.exe, this.antigravityHome);
       if (!creds) {
         throw new Error('未检测到 Antigravity 运行中的语言服务，请确保 Antigravity 原客户端正在运行');
       }
@@ -509,7 +526,7 @@ export class AntigravityClient implements LiveClient {
           rpcRes.statusCode === 403)
       ) {
         invalidateAntigravityCredentialsCache();
-        const freshCreds = await resolveAntigravityCredentials(runner?.exe);
+        const freshCreds = await resolveAntigravityCredentials(runner?.exe, this.antigravityHome);
         if (freshCreds) {
           creds = freshCreds;
           rpcRes = await submitAntigravityAskQuestion(creds, this.session.nativeId, {

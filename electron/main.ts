@@ -40,6 +40,9 @@ let serverChild: UtilityProcess | null = null;
 let isQuitting = false;
 let sseReq: http.ClientRequest | null = null;
 let notifiedSessions = new Set<string>();
+const notifiedSessionAt = new Map<string, number>();
+let lastApprovalNotificationAt = 0;
+const APPROVAL_NOTIFY_COOLDOWN_MS = 5 * 60 * 1000;
 
 const DEFAULT_PORT = 4317;
 let activePort = Number(process.env.AGENT_BOARD_PORT ?? DEFAULT_PORT);
@@ -212,9 +215,12 @@ async function startServer(): Promise<number> {
 }
 
 function showMainWindow() {
-  if (!mainWindow) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow();
     return;
+  }
+  if (mainWindow.webContents.isCrashed()) {
+    mainWindow.webContents.reload();
   }
   if (mainWindow.isMinimized()) mainWindow.restore();
   if (!mainWindow.isVisible()) mainWindow.show();
@@ -231,7 +237,7 @@ function connectEventStream() {
     sseReq = null;
   }
 
-  sseReq = http.get(`http://127.0.0.1:${activePort}/api/events`, (res) => {
+  sseReq = http.get(`http://127.0.0.1:${activePort}/api/events?role=background`, (res) => {
     let buffer = '';
     res.on('data', (chunk) => {
       buffer += chunk.toString();
@@ -289,7 +295,7 @@ function connectEventStream() {
 }
 
 function checkApprovalNotifications() {
-  http.get(`http://127.0.0.1:${activePort}/api/sessions`, (res) => {
+  http.get(`http://127.0.0.1:${activePort}/api/sessions?pageSize=100`, (res) => {
     if (res.statusCode !== 200) return;
     let raw = '';
     res.on('data', (c) => (raw += c));
@@ -301,21 +307,30 @@ function checkApprovalNotifications() {
 
         const activeApprovalIds = new Set<string>();
 
+        const now = Date.now();
         for (const s of sessions) {
           if (s.execution === 'WAITING_APPROVAL' || s.execution === 'WAITING_INPUT') {
             activeApprovalIds.add(s.id);
             if (!notifiedSessions.has(s.id)) {
-              notifiedSessions.add(s.id);
-              if (Notification.isSupported()) {
-                const n = new Notification({
-                  title: 'Agent Board · 等待审批',
-                  body: `${s.title}: ${s.stateReason || '智能体等待人工操作确认'}`,
-                  icon: getIconPath() || undefined,
-                });
-                n.on('click', () => {
-                  showMainWindow();
-                });
-                n.show();
+              const lastForSession = notifiedSessionAt.get(s.id) ?? 0;
+              if (
+                now - lastApprovalNotificationAt >= APPROVAL_NOTIFY_COOLDOWN_MS &&
+                now - lastForSession >= APPROVAL_NOTIFY_COOLDOWN_MS
+              ) {
+                notifiedSessions.add(s.id);
+                notifiedSessionAt.set(s.id, now);
+                lastApprovalNotificationAt = now;
+                if (Notification.isSupported()) {
+                  const n = new Notification({
+                    title: 'Agent Board · 等待审批',
+                    body: `${s.title}: ${s.stateReason || '智能体等待人工操作确认'}`,
+                    icon: getIconPath() || undefined,
+                  });
+                  n.on('click', () => {
+                    showMainWindow();
+                  });
+                  n.show();
+                }
               }
             }
           }
@@ -1093,6 +1108,24 @@ function createWindow() {
 
   mainWindow.webContents.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL) => {
     console.error(`[Agent Board Desktop] Failed to load ${validatedURL}: ${errorCode} (${errorDescription})`);
+    if (!isQuitting && errorCode !== -3) {
+      setTimeout(() => {
+        if (!isQuitting && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.loadURL(serverUrl);
+        }
+      }, 1500);
+    }
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_e, details) => {
+    console.error(`[Agent Board Desktop] Renderer process gone: ${details.reason} (${details.exitCode})`);
+    if (!isQuitting && details.reason !== 'clean-exit') {
+      setTimeout(() => {
+        if (!isQuitting && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.reload();
+        }
+      }, 600);
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {

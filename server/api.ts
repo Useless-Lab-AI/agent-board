@@ -39,6 +39,8 @@ const store = new SessionStore(
 const webPush = new WebPushManager(store);
 let pushBaselineInitialized = false;
 const notifiedWaitingStates = new Map<string, string>();
+let lastPushNotificationAt = 0;
+const PUSH_NOTIFY_COOLDOWN_MS = 5 * 60 * 1000;
 const discovery = new Discovery(
   [
     { provider: 'codex', root: path.join(codexHome, 'sessions') },
@@ -55,6 +57,7 @@ const titles = new SessionTitles(codexHome, claudeHome, antigravityHome);
 const observations = new Map<string, Observed>();
 const activityBaselines = new Map<string, Vector>();
 const clients = new Set<ServerResponse>();
+const viewerClients = new Set<ServerResponse>();
 function broadcast(event: string, data: unknown) {
   const payload = `event: ${event}\ndata: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`;
   for (const client of [...clients]) {
@@ -62,6 +65,7 @@ function broadcast(event: string, data: unknown) {
       client.write(payload);
     } catch {
       clients.delete(client);
+      viewerClients.delete(client);
     }
   }
 }
@@ -98,7 +102,8 @@ const broadcaster = new ProgressBroadcaster({
   claudeHome,
   antigravityHome,
   getViews: () => [...discovery.sessions.keys()].map(view),
-  hasActiveViewers: () => clients.size > 0,
+  hasActiveViewers: () => viewerClients.size > 0,
+  isInitialized: () => initialized,
   onBroadcast: (state) => broadcast('progress', state),
 });
 
@@ -657,10 +662,15 @@ function checkAndDispatchPushNotifications() {
     }
   }
 
+  const now = Date.now();
   for (const [id, v] of currentWaiting) {
     const stateSignature = `${v.execution}:${v.stateReason}`;
     if (notifiedWaitingStates.get(id) !== stateSignature) {
+      if (now - lastPushNotificationAt < PUSH_NOTIFY_COOLDOWN_MS) {
+        continue;
+      }
       notifiedWaitingStates.set(id, stateSignature);
+      lastPushNotificationAt = now;
       if (webPush.getSubscriptionCount() > 0) {
         void webPush.sendToAll((sub) =>
           buildWaitingPushPayload(
@@ -745,7 +755,10 @@ const activityInterval = setInterval(() => {
       changed = true;
     }
   }
-  if (changed) broadcast('change', {});
+  if (changed) {
+    broadcast('change', {});
+    broadcaster.notifySessionsChanged({ immediate: false });
+  }
 }, 1000);
 function view(id: string): SessionView {
   const s = discovery.sessions.get(id)!;
@@ -885,9 +898,28 @@ const server = createServer(async (req, res) => {
           pageSessions.unshift(view(pin));
         }
       }
+      let extraSessions: SessionView[] | undefined;
+      const rawIncludeIds = url.searchParams.get('includeIds');
+      if (rawIncludeIds && offset.offset === 0) {
+        const pageIdSet = new Set(pageSessions.map((s) => s.id));
+        const requestedIds = rawIncludeIds
+          .split(',')
+          .map((x) => x.trim())
+          .filter((x) => /^[a-f0-9]{24}$/.test(x))
+          .slice(0, 60);
+        const extras: SessionView[] = [];
+        for (const reqId of requestedIds) {
+          if (!pageIdSet.has(reqId) && discovery.sessions.has(reqId)) {
+            pageIdSet.add(reqId);
+            extras.push(view(reqId));
+          }
+        }
+        if (extras.length > 0) extraSessions = extras;
+      }
       res.end(
         JSON.stringify({
           sessions: pageSessions,
+          ...(extraSessions ? { extraSessions } : {}),
           total: sessions.length,
           nextCursor:
             offset.offset + size < sessions.length
@@ -903,6 +935,7 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/events') {
+      const isBackgroundRole = url.searchParams.get('role') === 'background';
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-store, no-transform');
       res.setHeader('Connection', 'keep-alive');
@@ -919,7 +952,10 @@ const server = createServer(async (req, res) => {
         return;
       }
       clients.add(res);
-      broadcaster.onViewerConnected();
+      if (!isBackgroundRole) {
+        viewerClients.add(res);
+        broadcaster.onViewerConnected();
+      }
       const heartbeat = setInterval(() => {
         try {
           res.write('event: ping\ndata: {}\n\n');
@@ -929,6 +965,7 @@ const server = createServer(async (req, res) => {
       }, 15000);
       const cleanup = () => {
         clients.delete(res);
+        viewerClients.delete(res);
         clearInterval(heartbeat);
       };
       req.on('close', cleanup);
@@ -976,6 +1013,7 @@ const server = createServer(async (req, res) => {
           : await interactions.interrupt(session.id, body);
         if (interaction[3] === 'send') {
           broadcast('change', {});
+          broadcaster.notifySessionsChanged({ immediate: false });
           scheduleReconcile(120);
         }
         res.end(JSON.stringify(result)); return;
@@ -1215,6 +1253,9 @@ const server = createServer(async (req, res) => {
       }
       store.save(meta);
       broadcast('change', {});
+      if (mutation[2] === 'archive' || mutation[2] === 'unarchive') {
+        broadcaster.notifySessionsChanged({ immediate: false });
+      }
       res.end(JSON.stringify(view(session.id)));
       return;
     }
@@ -1461,6 +1502,7 @@ const server = createServer(async (req, res) => {
           } catch {}
         }
         broadcast('change', {});
+        broadcaster.notifySessionsChanged({ immediate: true });
         res.end(
           JSON.stringify({
             ...result,

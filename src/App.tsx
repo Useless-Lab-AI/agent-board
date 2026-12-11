@@ -48,6 +48,8 @@ function isRunningStandalonePwa(): boolean {
 function BoardApp() {
   const { t, tr, locale } = useI18n();
   const [sessions, setSessions] = useState<SessionView[]>([]);
+  const sessionsRef = useRef<SessionView[]>([]);
+  sessionsRef.current = sessions;
   const [sources, setSources] = useState<SessionList['sources']>([]);
   const [provider, setProvider] = useState('');
   const [filter, setFilter] = useState('');
@@ -75,9 +77,13 @@ function BoardApp() {
   const firstLoad = useRef(true);
   const [hasPendingReorder, setHasPendingReorder] = useState(false);
   const [broadcastState, setBroadcastState] = useState<BroadcastState | null>(null);
+  const broadcastStateRef = useRef<BroadcastState | null>(null);
+  broadcastStateRef.current = broadcastState;
+  const broadcastRecvEpochRef = useRef(0);
   const [soundOn, setSoundOn] = useState(() => isSoundEnabled());
   const [pushOn, setPushOn] = useState(() => isPushEnabled());
   const prevWaiting = useRef(new Set<string>());
+  const lastWaitingNotifyAt = useRef(0);
 
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [newModalProvider, setNewModalProvider] = useState<Provider>('antigravity');
@@ -421,20 +427,40 @@ function BoardApp() {
     if (next) playSound('click');
   };
 
+  const applyIncomingBroadcastState = useCallback((incoming: BroadcastState) => {
+    setBroadcastState((prev) => {
+      if (
+        prev &&
+        typeof incoming.seq === 'number' &&
+        typeof prev.seq === 'number' &&
+        incoming.seq < prev.seq &&
+        !(incoming.seq <= 5 && prev.seq > 10)
+      ) {
+        return prev;
+      }
+      return incoming;
+    });
+  }, []);
+
+  const syncBroadcastState = useCallback(async () => {
+    try {
+      const st = await request<BroadcastState>(
+        `/api/broadcast?lang=${encodeURIComponent(locale)}`,
+      );
+      if (st && typeof st.enabled === 'boolean') {
+        broadcastRecvEpochRef.current += 1;
+        applyIncomingBroadcastState(st);
+      }
+    } catch {}
+  }, [locale, applyIncomingBroadcastState]);
+
+  const syncBroadcastStateRef = useRef(syncBroadcastState);
+  syncBroadcastStateRef.current = syncBroadcastState;
+
   useEffect(() => {
     void syncPushSubscriptionIfEnabled(locale);
-    let cancelled = false;
-    void request<BroadcastState>(`/api/broadcast?lang=${encodeURIComponent(locale)}`)
-      .then((st) => {
-        if (!cancelled && st && typeof st.enabled === 'boolean') {
-          setBroadcastState(st);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [locale]);
+    void syncBroadcastState();
+  }, [locale, syncBroadcastState]);
 
   const refresh = useCallback(
     async ({ manual = false, fromRetry = false }: { manual?: boolean; fromRetry?: boolean } = {}) => {
@@ -442,6 +468,9 @@ function BoardApp() {
       const hadError = Boolean(errorRef.current) || fromRetry;
       if (fromRetry || (manual && !connectedRef.current)) {
         forceReconnectEventStream();
+      }
+      if (manual && (hadError || !connectedRef.current || !broadcastStateRef.current)) {
+        void syncBroadcastStateRef.current();
       }
       const startedAt = Date.now();
       if (manual) {
@@ -451,6 +480,7 @@ function BoardApp() {
       const call = ++serial.current;
       try {
         const rows: SessionView[] = [];
+        const extraRows: SessionView[] = [];
         let cursor: string | null = null;
         let lastResult: SessionList | undefined;
         const totalPages = pagesRef.current;
@@ -461,8 +491,20 @@ function BoardApp() {
           });
           if (provider) query.set('provider', provider);
           if (filter) query.set('state', filter);
-          if (cursor) query.set('cursor', cursor);
-          else if (autoExpandRef.current) query.set('pin', autoExpandRef.current);
+          if (cursor) {
+            query.set('cursor', cursor);
+          } else {
+            if (autoExpandRef.current) query.set('pin', autoExpandRef.current);
+            if (!manual && sessionsRef.current.length > 0) {
+              query.set(
+                'includeIds',
+                sessionsRef.current
+                  .slice(0, 60)
+                  .map((s) => s.id)
+                  .join(','),
+              );
+            }
+          }
           const result = await request<SessionList & { error?: string }>(
             '/api/sessions?' + query,
             undefined,
@@ -470,6 +512,9 @@ function BoardApp() {
           );
           if ('error' in result && result.error) throw new Error(String(result.error));
           rows.push(...result.sessions);
+          if (Array.isArray(result.extraSessions)) {
+            extraRows.push(...result.extraSessions);
+          }
           cursor = result.nextCursor;
           lastResult = result;
           if (!cursor) break;
@@ -504,24 +549,45 @@ function BoardApp() {
             if (prev.length === 0) {
               return rows;
             }
-            const rowMap = new Map(rows.map((r) => [r.id, r]));
-            const orderDiverged =
-              rows.length !== prev.length ||
-              rows.some((r, idx) => r.id !== prev[idx]?.id) ||
-              rows.some((r) => !prev.some((p) => p.id === r.id));
-            if (orderDiverged) {
-              setHasPendingReorder(true);
-            }
-            return prev
+            const fullMap = new Map<string, SessionView>();
+            for (const extra of extraRows) fullMap.set(extra.id, extra);
+            for (const r of rows) fullMap.set(r.id, r);
+
+            const prevIds = new Set(prev.map((p) => p.id));
+            // Surface any newly active / waiting sessions immediately at the top without requiring manual refresh
+            const newlyActiveRows = !archive
+              ? rows.filter(
+                  (r) =>
+                    !prevIds.has(r.id) &&
+                    (r.execution === 'RUNNING' ||
+                      r.execution === 'WAITING_APPROVAL' ||
+                      r.execution === 'WAITING_INPUT' ||
+                      r.activity?.label === '近期有输出'),
+                )
+              : [];
+
+            const updatedPrev = prev
               .filter((s) => {
-                if (provider && s.provider !== provider) return false;
-                if (filter && s.execution !== filter && s.attention !== filter) return false;
-                const updated = rowMap.get(s.id);
-                if (updated) return updated.archived === archive;
+                const current = fullMap.get(s.id) ?? s;
+                if (provider && current.provider !== provider) return false;
+                if (filter && current.execution !== filter && current.attention !== filter) {
+                  return false;
+                }
+                if (fullMap.has(s.id)) return current.archived === archive;
                 if (!lastResult.nextCursor) return false;
                 return true;
               })
-              .map((s) => rowMap.get(s.id) ?? s);
+              .map((s) => fullMap.get(s.id) ?? s);
+
+            const merged =
+              newlyActiveRows.length > 0 ? [...newlyActiveRows, ...updatedPrev] : updatedPrev;
+
+            const orderDiverged =
+              rows.length !== merged.length ||
+              rows.some((r, idx) => r.id !== merged[idx]?.id) ||
+              rows.some((r) => !merged.some((p) => p.id === r.id));
+            setHasPendingReorder(orderDiverged);
+            return merged;
           });
         }
 
@@ -533,9 +599,15 @@ function BoardApp() {
         );
         const waitingIds = new Set(waitingSessions.map((s) => s.id));
         if (!firstLoad.current) {
+          const now = Date.now();
+          const WAITING_NOTIFY_COOLDOWN_MS = 5 * 60 * 1000;
           let playedAlert = false;
           for (const ws of waitingSessions) {
             if (!prevWaiting.current.has(ws.id)) {
+              if (now - lastWaitingNotifyAt.current < WAITING_NOTIFY_COOLDOWN_MS) {
+                break;
+              }
+              lastWaitingNotifyAt.current = now;
               if (!playedAlert) {
                 playSound('alert');
                 playedAlert = true;
@@ -548,6 +620,7 @@ function BoardApp() {
                 setAutoExpandId(targetId);
                 void refresh({ manual: true });
               });
+              break;
             }
           }
         }
@@ -688,15 +761,22 @@ function BoardApp() {
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
+    let wasDisconnected = false;
+    let hiddenSince = 0;
 
     const unsubscribe = subscribeServerEvents({
       onOpen: () => {
         if (disposed) return;
         setConnected(true);
         void refreshRef.current({ manual: false });
+        if (wasDisconnected || !broadcastStateRef.current) {
+          wasDisconnected = false;
+          void syncBroadcastStateRef.current();
+        }
       },
       onError: () => {
         if (disposed) return;
+        wasDisconnected = true;
         setConnected(false);
       },
       events: {
@@ -713,7 +793,8 @@ function BoardApp() {
           try {
             const parsed = JSON.parse(ev.data) as BroadcastState;
             if (parsed && typeof parsed.enabled === 'boolean') {
-              setBroadcastState(parsed);
+              broadcastRecvEpochRef.current += 1;
+              applyIncomingBroadcastState(parsed);
             }
           } catch {}
         },
@@ -729,12 +810,25 @@ function BoardApp() {
     const handleOnline = () => {
       forceReconnectEventStream();
       void refreshRef.current({ manual: true });
+      void syncBroadcastStateRef.current();
     };
 
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible' && (errorRef.current || !connectedRef.current)) {
-        forceReconnectEventStream();
-        void refreshRef.current({ manual: false });
+      if (document.visibilityState === 'hidden') {
+        hiddenSince = Date.now();
+        return;
+      }
+      if (document.visibilityState === 'visible') {
+        const hiddenDuration = hiddenSince > 0 ? Date.now() - hiddenSince : 0;
+        hiddenSince = 0;
+        if (errorRef.current || !connectedRef.current) {
+          forceReconnectEventStream();
+          void refreshRef.current({ manual: false });
+          void syncBroadcastStateRef.current();
+        } else if (hiddenDuration > 5000) {
+          void refreshRef.current({ manual: false });
+          void syncBroadcastStateRef.current();
+        }
       }
     };
 
@@ -796,11 +890,12 @@ function BoardApp() {
           locale,
         });
         if (next && typeof next.enabled === 'boolean') {
-          setBroadcastState(next);
+          broadcastRecvEpochRef.current += 1;
+          applyIncomingBroadcastState(next);
         }
       } catch {}
     },
-    [locale],
+    [locale, applyIncomingBroadcastState],
   );
 
   const handleTriggerNativeInstall = async (): Promise<boolean> => {

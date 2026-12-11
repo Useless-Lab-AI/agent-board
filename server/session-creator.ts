@@ -10,6 +10,7 @@ import { getAgentApiRunner } from './antigravity-client.js';
 import {
   resolveAntigravityCredentials,
   resolveAntigravityProjectId,
+  resolveAntigravityNewSessionModel,
   invalidateAntigravityCredentialsCache,
   type AntigravityCredentials,
 } from './antigravity-ls.js';
@@ -78,7 +79,7 @@ export async function createSession(
     }
 
     const isTestEnv = !!process.env.AGENT_BOARD_ANTIGRAVITY_HOME;
-    let creds = !isTestEnv ? await resolveAntigravityCredentials(runner.exe) : null;
+    let creds = !isTestEnv ? await resolveAntigravityCredentials(runner.exe, context.antigravityHome) : null;
     if (!isTestEnv && !creds) {
       throw new Error(
         '未检测到 Antigravity 语言服务（language_server.exe），请确保 Antigravity 原客户端正在运行',
@@ -86,16 +87,8 @@ export async function createSession(
     }
 
     const args = [...runner.argsPrefix, 'new-conversation'];
-    const modelStr = (options.model || '').toLowerCase();
-    let tier = 'flash';
-    if (modelStr.includes('pro') || modelStr.includes('opus') || modelStr.includes('argon')) {
-      tier = 'pro';
-    } else if (modelStr.includes('lite') || modelStr.includes('haiku')) {
-      tier = 'flash_lite';
-    } else if (['flash', 'pro', 'flash_lite'].includes(options.model || '')) {
-      tier = options.model!;
-    }
-    args.push(`--model=${tier}`);
+    const resolvedModel = await resolveAntigravityNewSessionModel(creds, options.model);
+    args.push(`--model=${resolvedModel}`);
     if (options.title && options.title.trim()) {
       args.push(`--title=${options.title.trim()}`);
     }
@@ -170,7 +163,7 @@ export async function createSession(
           msg.includes('project_id'))
       ) {
         invalidateAntigravityCredentialsCache();
-        creds = await resolveAntigravityCredentials(runner.exe);
+        creds = await resolveAntigravityCredentials(runner.exe, context.antigravityHome);
         if (!creds) {
           throw firstErr;
         }
@@ -186,6 +179,7 @@ export async function createSession(
       conversationId =
         parsed?.response?.newConversation?.conversationId ||
         parsed?.newConversation?.conversationId ||
+        parsed?.conversation?.id ||
         parsed?.conversationId ||
         '';
     } catch {

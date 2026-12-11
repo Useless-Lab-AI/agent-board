@@ -54,6 +54,7 @@ export interface EventPage {
 }
 export interface SessionList {
   sessions: SessionView[];
+  extraSessions?: SessionView[];
   total: number;
   nextCursor: string | null;
   initializing?: boolean;
@@ -75,6 +76,7 @@ export interface BroadcastChannelStatus {
   model: string | null;
 }
 export interface BroadcastState {
+  seq?: number;
   enabled: boolean;
   channelPreference: BroadcastChannelChoice;
   activeChannel: Provider | null;

@@ -1,4 +1,13 @@
-import { statSync, openSync, readSync, closeSync } from 'node:fs';
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  openSync,
+  readSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -68,36 +77,64 @@ export function getAntigravitySummaries(
 
     // Use dynamic require / import for node:sqlite to avoid startup crash on older node runtimes
     const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync(dbPath, { open: true, readOnly: true, timeout: 2000 });
-    const nextMap = new Map<string, AntigravitySummary>();
-    try {
-      const rows = db
-        .prepare(
-          'SELECT conversation_id, title, workspace_uris, status, not_fully_idle, killed, project_id FROM conversation_summaries',
-        )
-        .all() as any[];
-
-      for (const row of rows) {
-        if (!row.conversation_id) continue;
-        nextMap.set(row.conversation_id, {
-          conversationId: String(row.conversation_id),
-          title: typeof row.title === 'string' ? row.title.trim() : '',
-          cwd: parseWorkspaceCwd(row.workspace_uris),
-          status: String(row.status ?? ''),
-          notFullyIdle: row.not_fully_idle === 1,
-          killed: row.killed === 1,
-          projectId: String(row.project_id ?? ''),
-        });
-      }
-      cachedFingerprint = fp;
-      cachedTime = now;
-      cachedMap = nextMap;
-      return nextMap;
-    } finally {
+    const queryRowsFromPath = (targetDbPath: string): any[] => {
+      const db = new DatabaseSync(targetDbPath, { open: true, readOnly: true, timeout: 2000 });
       try {
-        db.close();
-      } catch {}
+        return db
+          .prepare(
+            'SELECT conversation_id, title, workspace_uris, status, not_fully_idle, killed, project_id FROM conversation_summaries',
+          )
+          .all() as any[];
+      } finally {
+        try {
+          db.close();
+        } catch {}
+      }
+    };
+
+    let rows: any[];
+    try {
+      rows = queryRowsFromPath(dbPath);
+    } catch {
+      // Fallback when Antigravity holds a write lock on conversation_summaries.db during active turns
+      const tmpBase = path.join(
+        os.tmpdir(),
+        `ab-ag-summaries-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.db`,
+      );
+      try {
+        for (const ext of ['', '-wal', '-shm']) {
+          const src = `${dbPath}${ext}`;
+          if (existsSync(src)) {
+            copyFileSync(src, `${tmpBase}${ext}`);
+          }
+        }
+        rows = queryRowsFromPath(tmpBase);
+      } finally {
+        for (const ext of ['', '-wal', '-shm']) {
+          try {
+            if (existsSync(`${tmpBase}${ext}`)) unlinkSync(`${tmpBase}${ext}`);
+          } catch {}
+        }
+      }
     }
+
+    const nextMap = new Map<string, AntigravitySummary>();
+    for (const row of rows) {
+      if (!row.conversation_id) continue;
+      nextMap.set(row.conversation_id, {
+        conversationId: String(row.conversation_id),
+        title: typeof row.title === 'string' ? row.title.trim() : '',
+        cwd: parseWorkspaceCwd(row.workspace_uris),
+        status: String(row.status ?? ''),
+        notFullyIdle: row.not_fully_idle === 1,
+        killed: row.killed === 1,
+        projectId: String(row.project_id ?? ''),
+      });
+    }
+    cachedFingerprint = fp;
+    cachedTime = now;
+    cachedMap = nextMap;
+    return nextMap;
   } catch {
     return cachedMap;
   }
@@ -165,6 +202,11 @@ export function getAntigravityTranscriptStatus(
       if (text.includes('sender=') && !text.includes('sender=system')) {
         return { state: 'RUNNING', reason: '智能体正在思考回复' };
       }
+      // SessionStart hooks and system wakeups write SYSTEM_MESSAGE immediately after USER_INPUT while the agent is still thinking
+      const ageMs = Date.now() - st.mtimeMs;
+      if (ageMs <= 15000) {
+        return { state: 'RUNNING', reason: '智能体正在思考回复' };
+      }
       return { state: 'IDLE', reason: 'Antigravity 系统就绪' };
     }
     if (tp === 'PLANNER_RESPONSE') {
@@ -190,7 +232,7 @@ export function getAntigravityTranscriptStatus(
       // Tool finished (status === DONE). If file was recently touched, agent is preparing the next turn.
       const ageMs = Date.now() - st.mtimeMs;
       if (ageMs > 15000) {
-        return { state: 'IDLE', reason: 'Antigravity 会话就绪 / 空闲' };
+        return { state: 'IDLE', reason: 'Antigravity 工具执行完毕' };
       }
       return { state: 'RUNNING', reason: '智能体正在处理工具返回结果' };
     }
@@ -346,6 +388,15 @@ export function getAntigravityExecution(
             return { state: 'IDLE', reason: 'Antigravity 会话就绪 / 空闲' };
           }
         } catch {}
+      }
+      if (
+        realTime.state === 'IDLE' &&
+        (realTime.reason === 'Antigravity 系统就绪' ||
+          realTime.reason === 'Antigravity 工具执行完毕') &&
+        summary &&
+        (summary.notFullyIdle || summary.status === 'CASCADE_RUN_STATUS_RUNNING')
+      ) {
+        return { state: 'RUNNING', reason: 'Antigravity 会话正在执行中' };
       }
       return realTime;
     }

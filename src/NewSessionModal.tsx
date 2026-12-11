@@ -92,11 +92,11 @@ interface CreateResult {
 
 export const AGENT_MODELS: Record<Provider, { value: string; label: string }[]> = {
   antigravity: [
-    { value: 'Gemini 4 Argon', label: 'Gemini 4 Argon' },
-    { value: 'Gemini 3.8 Flash', label: 'Gemini 3.8 Flash' },
+    { value: 'Gemini 4 Neon', label: 'Gemini 4 Neon' },
+    { value: 'Gemini 4 Carbon', label: 'Gemini 4 Carbon' },
+    { value: 'Gemini 4 Hydrogen', label: 'Gemini 4 Hydrogen' },
     { value: 'Claude Opus 5.5', label: 'Claude Opus 5.5' },
     { value: 'Claude Sonnet 5.5', label: 'Claude Sonnet 5.5' },
-    { value: 'GPT-OSS 120B (Medium)', label: 'GPT-OSS 120B (Medium)' },
   ],
   claude: [
     { value: '', label: 'Default (recommended)' },
@@ -141,7 +141,7 @@ export function NewSessionModal({
   const attachmentsRef = useRef<AttachedFileItem[]>([]);
   attachmentsRef.current = attachments;
   const [title, setTitle] = useState('');
-  const [model, setModel] = useState<string>('Gemini 4 Argon');
+  const [model, setModel] = useState<string>('Gemini 4 Neon');
   const [availableModels, setAvailableModels] = useState<Record<Provider, { value: string; label: string }[]>>(AGENT_MODELS);
   const [isCustomModel, setIsCustomModel] = useState(false);
   const [customModel, setCustomModel] = useState('');
@@ -182,7 +182,7 @@ export function NewSessionModal({
       setProvider(initialProvider);
       setIsCustomModel(false);
       setCustomModel('');
-      setModel(initialProvider === 'antigravity' ? (availableModels.antigravity[0]?.value || 'Gemini 4 Argon') : '');
+      setModel(initialProvider === 'antigravity' ? (availableModels.antigravity[0]?.value || 'Gemini 4 Neon') : '');
       setError('');
       setPrompt('');
       setAttachments([]);
@@ -196,7 +196,7 @@ export function NewSessionModal({
               setModel((prev) =>
                 data.antigravity.some((m) => m.value === prev)
                   ? prev
-                  : data.antigravity[0]?.value || 'Gemini 4 Argon',
+                  : data.antigravity[0]?.value || 'Gemini 4 Neon',
               );
             }
           }

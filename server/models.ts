@@ -16,11 +16,11 @@ export interface ModelOption {
 
 export const DEFAULT_AGENT_MODELS: Record<Provider, ModelOption[]> = {
   antigravity: [
-    { value: 'Gemini 4 Argon', label: 'Gemini 4 Argon' },
-    { value: 'Gemini 3.8 Flash', label: 'Gemini 3.8 Flash' },
+    { value: 'Gemini 4 Neon', label: 'Gemini 4 Neon' },
+    { value: 'Gemini 4 Carbon', label: 'Gemini 4 Carbon' },
+    { value: 'Gemini 4 Hydrogen', label: 'Gemini 4 Hydrogen' },
     { value: 'Claude Opus 5.5', label: 'Claude Opus 5.5' },
     { value: 'Claude Sonnet 5.5', label: 'Claude Sonnet 5.5' },
-    { value: 'GPT-OSS 120B (Medium)', label: 'GPT-OSS 120B (Medium)' },
   ],
   claude: [
     { value: '', label: 'Default (recommended)' },
@@ -57,7 +57,7 @@ async function requestUserStatus(address: string, csrfToken: string): Promise<st
   return new Promise<string>((resolve, reject) => {
     const req = http.request(
       {
-        hostname: host,
+        hostname: host === 'localhost' ? '127.0.0.1' : host,
         port: Number(port),
         path: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
         method: 'POST',
@@ -66,6 +66,7 @@ async function requestUserStatus(address: string, csrfToken: string): Promise<st
           'Content-Length': Buffer.byteLength(body),
           'Connect-Protocol-Version': '1',
           'X-Codeium-Csrf-Token': csrfToken,
+          'x-antigravity-csrf-token': csrfToken,
         },
         timeout: 2500,
       },
@@ -123,10 +124,11 @@ async function fetchAntigravityLiveModels(): Promise<ModelOption[] | null> {
     ];
 
     if (allLabels.length > 0) {
+      const effortSuffixRe = /\s*\((XHigh|High|Medium|Low|Minimal|None)\)\s*$/i;
       const baseCounts = new Map<string, number>();
       const uniqueFullLabels = new Set<string>(allLabels);
       for (const label of uniqueFullLabels) {
-        const baseName = label.replace(/\s*\((High|Medium|Low)\)\s*$/, '').trim();
+        const baseName = label.replace(effortSuffixRe, '').trim();
         baseCounts.set(baseName, (baseCounts.get(baseName) || 0) + 1);
       }
 
@@ -134,7 +136,7 @@ async function fetchAntigravityLiveModels(): Promise<ModelOption[] | null> {
       const list: ModelOption[] = [];
       for (const rawLabel of allLabels) {
         if (!rawLabel) continue;
-        const baseName = rawLabel.replace(/\s*\((High|Medium|Low)\)\s*$/, '').trim();
+        const baseName = rawLabel.replace(effortSuffixRe, '').trim();
         const displayName = (baseCounts.get(baseName) || 0) > 1 ? baseName : rawLabel.trim();
         if (!seen.has(displayName)) {
           seen.add(displayName);

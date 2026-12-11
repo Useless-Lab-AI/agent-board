@@ -68,11 +68,12 @@ export function LiveBroadcastBar({
   const activeChannel = state?.activeChannel ?? null;
   const activeModel = state?.activeModel ?? null;
   const channelPref = state?.channelPreference ?? 'auto';
-  const channels = state?.availableChannels ?? [
-    { provider: 'antigravity' as const, available: false, model: null },
-    { provider: 'codex' as const, available: false, model: null },
-    { provider: 'claude' as const, available: false, model: null },
-  ];
+  const channels = (
+    state?.availableChannels ?? [
+      { provider: 'codex' as const, available: false, model: null },
+      { provider: 'claude' as const, available: false, model: null },
+    ]
+  ).filter((ch) => ch.provider !== 'antigravity');
 
   const hasWaitingItem = items.some(
     (item) => item.execution === 'WAITING_APPROVAL' || item.execution === 'WAITING_INPUT',
@@ -314,7 +315,7 @@ export function LiveBroadcastBar({
           </span>
         )}
 
-        {enabled && items.length > 1 && (
+        {enabled && items.length >= 1 && (
           <div className={styles.broadcastJumpList}>
             {items.slice(0, 3).map((item) => {
               const shortLabel = item.projectName || tr(item.sessionTitle);
