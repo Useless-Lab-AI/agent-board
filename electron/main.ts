@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  screen,
   Tray,
   Menu,
   MenuItemConstructorOptions,
@@ -28,10 +29,92 @@ if (process.platform === 'win32') {
   app.setAppUserModelId('com.agentboard.desktop');
 }
 
-const isSingleInstance = app.requestSingleInstanceLock();
+const isAgentSandboxLaunch = Boolean(
+  process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_CONVERSATION_ID,
+);
+const sandboxMarkerFile = path.join(app.getPath('userData'), 'agent-sandbox-instance.json');
+
+function isPidRunning(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function readActiveSandboxInstancePid(): number {
+  try {
+    if (!fs.existsSync(sandboxMarkerFile)) return 0;
+    const parsed = JSON.parse(fs.readFileSync(sandboxMarkerFile, 'utf8'));
+    const pid = Number(parsed?.pid ?? 0);
+    if (pid > 0 && pid !== process.pid && isPidRunning(pid)) {
+      return pid;
+    }
+    fs.unlinkSync(sandboxMarkerFile);
+  } catch {}
+  return 0;
+}
+
+function writeSandboxMarker() {
+  if (!isAgentSandboxLaunch) return;
+  try {
+    fs.mkdirSync(path.dirname(sandboxMarkerFile), { recursive: true });
+    fs.writeFileSync(
+      sandboxMarkerFile,
+      JSON.stringify({ pid: process.pid, startedAt: Date.now() }),
+      'utf8',
+    );
+  } catch {}
+}
+
+function clearOwnSandboxMarker() {
+  if (!isAgentSandboxLaunch) return;
+  try {
+    if (!fs.existsSync(sandboxMarkerFile)) return;
+    const parsed = JSON.parse(fs.readFileSync(sandboxMarkerFile, 'utf8'));
+    if (Number(parsed?.pid) === process.pid) {
+      fs.unlinkSync(sandboxMarkerFile);
+    }
+  } catch {}
+}
+
+// Read any active agent-sandbox marker BEFORE requestSingleInstanceLock(), because on Windows
+// Chromium's ProcessSingleton delivers 'second-instance' synchronously via WM_COPYDATA before returning.
+const preLockSandboxPid = !isAgentSandboxLaunch ? readActiveSandboxInstancePid() : 0;
+const isSingleInstance = app.requestSingleInstanceLock({
+  interactiveUserLaunch: !isAgentSandboxLaunch,
+});
+let sandboxTakeoverPromise: Promise<void> | null = null;
+
 if (!isSingleInstance) {
-  app.quit();
-  process.exit(0);
+  const blockingSandboxPid = preLockSandboxPid || (!isAgentSandboxLaunch ? readActiveSandboxInstancePid() : 0);
+  if (!blockingSandboxPid) {
+    app.quit();
+    process.exit(0);
+  }
+  // An invisible agent-sandboxed instance held the lock; wait for it to exit, then relaunch cleanly
+  // (Chromium's ProcessSingleton caches the initial false result per process, so a fresh process must acquire the lock).
+  sandboxTakeoverPromise = (async () => {
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      if (i === 4 && isPidRunning(blockingSandboxPid)) {
+        try {
+          process.kill(blockingSandboxPid);
+        } catch {}
+      }
+      if (!isPidRunning(blockingSandboxPid)) {
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    app.relaunch();
+    app.exit(0);
+  })();
+} else if (isAgentSandboxLaunch) {
+  writeSandboxMarker();
+  process.on('exit', clearOwnSandboxMarker);
 }
 
 let mainWindow: BrowserWindow | null = null;
@@ -1077,8 +1160,28 @@ function createWindow() {
   };
 
   if (typeof bounds.x === 'number' && typeof bounds.y === 'number') {
-    winOptions.x = bounds.x;
-    winOptions.y = bounds.y;
+    try {
+      const displays = screen.getAllDisplays();
+      const visibleOnAnyDisplay =
+        displays.length === 0 ||
+        displays.some((d) => {
+          const wa = d.workArea;
+          const overlapX =
+            Math.min(bounds.x! + bounds.width, wa.x + wa.width) - Math.max(bounds.x!, wa.x);
+          const overlapY =
+            Math.min(bounds.y! + bounds.height, wa.y + wa.height) - Math.max(bounds.y!, wa.y);
+          return overlapX >= 120 && overlapY >= 80;
+        });
+      if (visibleOnAnyDisplay) {
+        winOptions.x = bounds.x;
+        winOptions.y = bounds.y;
+      } else {
+        winOptions.center = true;
+      }
+    } catch {
+      winOptions.x = bounds.x;
+      winOptions.y = bounds.y;
+    }
   }
 
   mainWindow = new BrowserWindow(winOptions);
@@ -1179,7 +1282,26 @@ ipcMain.handle('desktop:ensure-server', async () => {
   }
 });
 
-app.on('second-instance', () => {
+app.on('second-instance', (_event, _commandLine, _workingDirectory, additionalData: any) => {
+  if (isAgentSandboxLaunch && additionalData?.interactiveUserLaunch) {
+    isQuitting = true;
+    clearOwnSandboxMarker();
+    if (updateCheckTimer) {
+      clearInterval(updateCheckTimer);
+      updateCheckTimer = null;
+    }
+    if (sseReq) {
+      sseReq.destroy();
+      sseReq = null;
+    }
+    if (serverChild) {
+      serverChild.kill();
+      serverChild = null;
+    }
+    app.releaseSingleInstanceLock();
+    app.quit();
+    return;
+  }
   showMainWindow();
 });
 
@@ -1189,6 +1311,7 @@ app.on('activate', () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  clearOwnSandboxMarker();
   saveWindowBounds();
   if (updateCheckTimer) {
     clearInterval(updateCheckTimer);
@@ -1202,6 +1325,9 @@ app.on('before-quit', () => {
 });
 
 app.whenReady().then(async () => {
+  if (sandboxTakeoverPromise) {
+    await sandboxTakeoverPromise;
+  }
   setupNativeAutoUpdater();
   setupApplicationMenu();
   createTray();
